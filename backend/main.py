@@ -1,3 +1,4 @@
+from collections import Counter
 import math
 import random
 import uuid
@@ -102,6 +103,9 @@ def calculate_slots(
     while current_time < schedule.close_time:
         slot_start = datetime.combine(target_date, current_time)
         slot_end = slot_start + timedelta(hours=1)
+        close_dt = datetime.combine(target_date, schedule.close_time)
+        if slot_end > close_dt:
+            break
 
         is_booked = any(
             b.status != BookingStatus.CANCELLED and
@@ -608,7 +612,9 @@ async def get_latest_reviews(
     """Последние отзывы для главной страницы"""
     query = (
         select(Review)
+        .join(Room, Review.room_id == Room.id)
         .options(selectinload(Review.room))
+        .where(Room.is_active == True)
         .order_by(Review.created_at.desc())
         .limit(limit)
     )
@@ -709,32 +715,98 @@ async def validate_promo_code(
         message=f"Промокод применен! Скидка {promo.discount_percent}% (-{discount_amount} ₽)"
     )
 
+async def _resolve_active_services(db: AsyncSession, service_ids: List[int]) -> List[tuple[Service, int]]:
+    """Загружает активные услуги по списку ID с учетом количества, отклоняя несуществующие/неактивные."""
+    if not service_ids:
+        return []
+    counts = Counter(service_ids)
+    res = await db.execute(select(Service).where(Service.id.in_(counts.keys()), Service.is_active == True))
+    services_map = {s.id: s for s in res.scalars().all()}
+    missing = [sid for sid in counts if sid not in services_map]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Выбраны несуществующие или неактивные услуги: {missing}"
+        )
+    return [(services_map[sid], qty) for sid, qty in counts.items()]
+
+
+async def _resolve_valid_promo(
+    db: AsyncSession,
+    promo_code_str: Optional[str],
+    for_update: bool = False,
+) -> Optional[PromoCode]:
+    """Проверяет существование, активность и лимит использований промокода."""
+    if not promo_code_str or not promo_code_str.strip():
+        return None
+    query = select(PromoCode).where(
+        PromoCode.code == promo_code_str.strip().upper(),
+        PromoCode.is_active == True,
+    )
+    if for_update:
+        query = query.with_for_update()
+    promo = (await db.execute(query)).scalar_one_or_none()
+    if not promo:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Промокод не найден или срок его действия истек"
+        )
+    if promo.current_uses >= promo.max_uses:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Лимит использований данного промокода исчерпан"
+        )
+    return promo
+
+
+def _normalize_and_validate_interval(raw_start: datetime, raw_end: datetime) -> tuple[datetime, datetime]:
+    start_time = raw_start.replace(tzinfo=None) if raw_start.tzinfo else raw_start
+    end_time = raw_end.replace(tzinfo=None) if raw_end.tzinfo else raw_end
+
+    if start_time >= end_time:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Время окончания брони должно быть позже времени начала"
+        )
+    if start_time.date() != end_time.date():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Бронирование должно начинаться и заканчиваться в пределах одного календарного дня"
+        )
+    duration_sec = (end_time - start_time).total_seconds()
+    if duration_sec < 3600:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Минимальная продолжительность бронирования — 1 час"
+        )
+    if duration_sec % 3600 != 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Продолжительность бронирования должна быть кратна 1 часу"
+        )
+    return start_time, end_time
+
+
 @app.post("/api/pricing/calculate", response_model=PriceCalculationResponse, tags=["Bookings"])
 async def calculate_price(
     req: PriceCalculationRequest,
     db: AsyncSession = Depends(get_db)
 ):
     """Калькулятор стоимости бронирования: выходные, скидка от 4 часов, услуги и промокод"""
+    start_time, end_time = _normalize_and_validate_interval(req.start_time, req.end_time)
+
     room_res = await db.execute(select(Room).where(Room.id == req.room_id, Room.is_active == True))
     room = room_res.scalar_one_or_none()
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Зал не найден")
 
-    services_with_qty = []
-    if req.service_ids:
-        svc_res = await db.execute(select(Service).where(Service.id.in_(req.service_ids)))
-        for svc in svc_res.scalars().all():
-            services_with_qty.append((svc, 1))
-
-    promo = None
-    if req.promo_code:
-        promo_res = await db.execute(select(PromoCode).where(PromoCode.code == req.promo_code.strip().upper(), PromoCode.is_active == True))
-        promo = promo_res.scalar_one_or_none()
+    services_with_qty = await _resolve_active_services(db, req.service_ids)
+    promo = await _resolve_valid_promo(db, req.promo_code)
 
     breakdown = calculate_pricing_breakdown(
         price_per_hour=room.price_per_hour,
-        start_time=req.start_time,
-        end_time=req.end_time,
+        start_time=start_time,
+        end_time=end_time,
         services=services_with_qty,
         promo_code=promo
     )
@@ -764,20 +836,7 @@ async def create_booking(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    start_time = booking_data.start_time.replace(tzinfo=None) if booking_data.start_time.tzinfo else booking_data.start_time
-    end_time = booking_data.end_time.replace(tzinfo=None) if booking_data.end_time.tzinfo else booking_data.end_time
-
-    if start_time >= end_time:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Время окончания брони должно быть позже времени начала"
-        )
-
-    if (end_time - start_time).total_seconds() < 3600:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Минимальная продолжительность бронирования — 1 час"
-        )
+    start_time, end_time = _normalize_and_validate_interval(booking_data.start_time, booking_data.end_time)
 
     if start_time < datetime.now() - timedelta(minutes=5):
         raise HTTPException(
@@ -785,7 +844,10 @@ async def create_booking(
             detail="Нельзя забронировать зал на прошедшее время"
         )
 
-    room_res = await db.execute(select(Room).where(Room.id == booking_data.room_id, Room.is_active == True))
+    # Блокировка строки зала до завершения транзакции защищает от race condition при одновременной броне
+    room_res = await db.execute(
+        select(Room).where(Room.id == booking_data.room_id, Room.is_active == True).with_for_update()
+    )
     room = room_res.scalar_one_or_none()
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Зал не найден")
@@ -812,22 +874,13 @@ async def create_booking(
             detail="Выбранное время уже занято другой бронью"
         )
 
-    # Проверка промокода
-    promo_obj = None
-    if booking_data.promo_code:
-        promo_res = await db.execute(
-            select(PromoCode).where(PromoCode.code == booking_data.promo_code.strip().upper(), PromoCode.is_active == True)
-        )
-        promo_obj = promo_res.scalar_one_or_none()
-        if promo_obj and promo_obj.current_uses < promo_obj.max_uses:
-            promo_obj.current_uses += 1
+    # Проверка и списание промокода
+    promo_obj = await _resolve_valid_promo(db, booking_data.promo_code, for_update=True)
+    if promo_obj:
+        promo_obj.current_uses += 1
 
-    # Загрузка выбранных услуг
-    selected_services = []
-    if booking_data.service_ids:
-        s_res = await db.execute(select(Service).where(Service.id.in_(booking_data.service_ids)))
-        for s in s_res.scalars().all():
-            selected_services.append((s, 1))
+    # Загрузка и проверка активных услуг
+    selected_services = await _resolve_active_services(db, booking_data.service_ids)
 
     # Расчет цены
     pricing = calculate_pricing_breakdown(
@@ -1011,6 +1064,12 @@ async def _cancel_booking_with_reason(
     payment = pay_res.scalars().first()
     if payment:
         payment.status = PaymentStatus.REFUNDED
+
+    if booking.promo_code_id:
+        promo_res = await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id))
+        promo_obj = promo_res.scalar_one_or_none()
+        if promo_obj and promo_obj.current_uses > 0:
+            promo_obj.current_uses -= 1
 
     db.add(BookingStatusLog(
         booking_id=booking.id,
@@ -1520,7 +1579,8 @@ async def update_booking_status(
             )
         await _cancel_booking_with_reason(db, booking, admin.id, reason)
     elif old_status == BookingStatus.CANCELLED:
-        # Восстановление отмененной будущей записи
+        # Восстановление отмененной будущей записи с блокировкой строки зала от race condition
+        await db.execute(select(Room.id).where(Room.id == booking.room_id).with_for_update())
         if await check_overbooking(db, booking.room_id, booking.start_time, booking.end_time):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1535,6 +1595,11 @@ async def update_booking_status(
         booking.status = new_status
         booking.cancellation_reason = None
         booking.cancelled_at = None
+        if booking.promo_code_id:
+            promo_res = await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id))
+            promo_obj = promo_res.scalar_one_or_none()
+            if promo_obj and promo_obj.current_uses < promo_obj.max_uses:
+                promo_obj.current_uses += 1
         if new_status == BookingStatus.CONFIRMED:
             pay_res = await db.execute(
                 select(Payment).where(Payment.booking_id == booking.id, Payment.status == PaymentStatus.REFUNDED)
@@ -1591,6 +1656,7 @@ async def restore_booking(
     if booking.end_time <= datetime.now():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя восстановить уже прошедшую запись")
 
+    await db.execute(select(Room.id).where(Room.id == booking.room_id).with_for_update())
     if await check_overbooking(db, booking.room_id, booking.start_time, booking.end_time):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Выбранное время уже занято другой бронью")
 
@@ -1598,6 +1664,11 @@ async def restore_booking(
     booking.status = target_status
     booking.cancellation_reason = None
     booking.cancelled_at = None
+    if booking.promo_code_id:
+        promo_res = await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id))
+        promo_obj = promo_res.scalar_one_or_none()
+        if promo_obj and promo_obj.current_uses < promo_obj.max_uses:
+            promo_obj.current_uses += 1
 
     if target_status == BookingStatus.CONFIRMED:
         pay_res = await db.execute(

@@ -51,7 +51,11 @@ def calculate_pricing_breakdown(
 
     # 4. Промокод
     promo_discount_amount = 0
-    if promo_code and promo_code.is_active:
+    promo_has_uses = bool(
+        promo_code
+        and (promo_code.max_uses is None or (promo_code.current_uses or 0) < promo_code.max_uses)
+    )
+    if promo_code and promo_code.is_active and promo_has_uses:
         calculated_discount = int(subtotal_before_promo * (promo_code.discount_percent / 100.0))
         if promo_code.max_discount and calculated_discount > promo_code.max_discount:
             promo_discount_amount = promo_code.max_discount

@@ -6,7 +6,9 @@ from sqlalchemy import select
 from main import app
 from auth import create_access_token, hash_password
 from database import async_session_maker, init_db
-from models import User, Room, Booking, BookingStatus, UserRole
+from models import User, Room, Booking, BookingStatus, UserRole, PromoCode, Service, ServiceCategory, Schedule, Review
+from services.pricing_service import calculate_pricing_breakdown
+from main import calculate_slots
 
 
 @pytest.mark.asyncio
@@ -502,3 +504,136 @@ async def test_backend_filters_search_and_sorting():
         res_adm_bookings = await client.get("/api/admin/bookings", headers=admin_headers, params={"status": "cancelled"})
         assert res_adm_bookings.status_code == 200
         assert all(b["status"] == "cancelled" for b in res_adm_bookings.json())
+
+
+@pytest.mark.asyncio
+async def test_promo_services_interval_slots_and_reviews_fixes():
+    await init_db()
+    async with async_session_maker() as session:
+        user_res = await session.execute(select(User).where(User.role == UserRole.CLIENT).limit(1))
+        client_user = user_res.scalar_one()
+        room_res = await session.execute(select(Room).where(Room.is_active == True).limit(1))
+        room = room_res.scalar_one()
+
+        ts = int(datetime.now().timestamp() * 1000)
+        exhausted_promo = PromoCode(code=f"EXH{ts}", discount_percent=50, max_uses=1, current_uses=1, is_active=True)
+        limited_promo = PromoCode(code=f"LIM{ts}", discount_percent=10, max_uses=2, current_uses=0, is_active=True)
+        inactive_svc = Service(name=f"OldSvc{ts}", category=ServiceCategory.EXTRA, price=500, is_per_hour=False, is_active=False)
+        session.add_all([exhausted_promo, limited_promo, inactive_svc])
+        await session.commit()
+        exh_id, lim_id, inact_svc_id = exhausted_promo.id, limited_promo.id, inactive_svc.id
+
+    # 1. calculate_pricing_breakdown не применяет исчерпанный промокод
+    bd = calculate_pricing_breakdown(
+        price_per_hour=2000,
+        start_time=datetime(2026, 12, 9, 10, 0),
+        end_time=datetime(2026, 12, 9, 12, 0),
+        promo_code=exhausted_promo,
+    )
+    assert bd["promo_discount_amount"] == 0
+    assert bd["final_total"] == 4000
+
+    # 2. calculate_slots не выдает обрезанный слот 22:00 при закрытии в 22:30
+    from datetime import time as dt_time
+    sched = Schedule(room_id=1, day_of_week=2, open_time=dt_time(20, 0), close_time=dt_time(22, 30))
+    slots = calculate_slots(sched, [], (datetime.now() + timedelta(days=3)).date())
+    assert [s.time for s in slots] == ["20:00", "21:00"]
+
+    u_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(client_user.id), 'email': client_user.email, 'role': 'client'})}"
+    }
+    future_day = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d")
+    next_day = (datetime.now() + timedelta(days=15)).strftime("%Y-%m-%d")
+    created_booking_id = None
+
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 3. Исчерпанный промокод отклоняется при создании брони -> 400
+            r_exh = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T10:00:00",
+                    "end_time": f"{future_day}T12:00:00",
+                    "promo_code": f"EXH{ts}",
+                },
+            )
+            assert r_exh.status_code == 400
+
+            # 4. Неактивная услуга отклоняется -> 400
+            r_inact = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T10:00:00",
+                    "end_time": f"{future_day}T12:00:00",
+                    "service_ids": [inact_svc_id],
+                },
+            )
+            assert r_inact.status_code == 400
+
+            # 5. Многодневная бронь и некратная часу бронь отклоняются -> 400
+            r_multiday = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T10:00:00",
+                    "end_time": f"{next_day}T12:00:00",
+                },
+            )
+            assert r_multiday.status_code == 400
+
+            r_frac = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T10:00:00",
+                    "end_time": f"{future_day}T11:59:00",
+                },
+            )
+            assert r_frac.status_code == 400
+
+            # 6. Валидная бронь с промокодом увеличивает current_uses, а при отмене возвращает его
+            r_ok = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T10:00:00",
+                    "end_time": f"{future_day}T12:00:00",
+                    "promo_code": f"LIM{ts}",
+                },
+            )
+            assert r_ok.status_code == 201
+            created_booking_id = r_ok.json()["id"]
+
+            async with async_session_maker() as s2:
+                p_after_create = await s2.get(PromoCode, lim_id)
+                assert p_after_create.current_uses == 1
+
+            r_canc = await client.patch(
+                f"/api/bookings/{created_booking_id}/cancel",
+                headers=u_headers,
+                json={"reason": "Изменились планы"},
+            )
+            assert r_canc.status_code == 200
+
+            async with async_session_maker() as s3:
+                p_after_cancel = await s3.get(PromoCode, lim_id)
+                assert p_after_cancel.current_uses == 0
+    finally:
+        async with async_session_maker() as session:
+            if created_booking_id:
+                b = await session.get(Booking, created_booking_id)
+                if b:
+                    await session.delete(b)
+            for cls, oid in ((PromoCode, exh_id), (PromoCode, lim_id), (Service, inact_svc_id)):
+                obj = await session.get(cls, oid)
+                if obj:
+                    await session.delete(obj)
+            await session.commit()
