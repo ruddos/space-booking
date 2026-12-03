@@ -1,7 +1,20 @@
+import re
 from datetime import datetime, time
 from typing import Optional, List
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from models import UserRole, BookingStatus, ServiceCategory
+
+
+def _validate_optional_phone(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    cleaned = v.strip()
+    if not cleaned:
+        return None
+    digits = re.sub(r"\D", "", cleaned)
+    if not re.fullmatch(r"\+?[\d\s\-\(\)]{7,20}", cleaned) or not (7 <= len(digits) <= 15):
+        raise ValueError("Некорректный формат номера телефона (ожидается от 7 до 15 цифр)")
+    return cleaned
 
 # --- Amenity Schemas ---
 class AmenityBase(BaseModel):
@@ -116,10 +129,15 @@ class BookingCreate(BaseModel):
     end_time: datetime
     additional_services: List[str] = []
     service_ids: List[int] = []
-    promo_code: Optional[str] = None
-    comment: Optional[str] = None
-    contact_name: Optional[str] = None
-    contact_phone: Optional[str] = None
+    promo_code: Optional[str] = Field(None, max_length=50)
+    comment: Optional[str] = Field(None, max_length=1000)
+    contact_name: Optional[str] = Field(None, min_length=2, max_length=100)
+    contact_phone: Optional[str] = Field(None, max_length=20)
+
+    @field_validator("contact_phone")
+    @classmethod
+    def check_contact_phone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_phone(v)
 
 class BookingResponse(BaseModel):
     id: int
@@ -204,8 +222,8 @@ class PromoCodeResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 class PromoValidateRequest(BaseModel):
-    code: str
-    total_amount: int
+    code: str = Field(..., min_length=1, max_length=50)
+    total_amount: int = Field(..., ge=0)
 
 class PromoValidateResponse(BaseModel):
     valid: bool
@@ -301,10 +319,10 @@ class BlogPostUpdate(BaseModel):
 
 # --- Contact & Newsletter Schemas (Экран 08 & 09) ---
 class ContactMessageCreate(BaseModel):
-    name: str
+    name: str = Field(..., min_length=2, max_length=100)
     email: EmailStr
-    topic: str = "Вопрос по бронированию"
-    message: str
+    topic: str = Field("Вопрос по бронированию", min_length=2, max_length=100)
+    message: str = Field(..., min_length=5, max_length=2000)
 
 class NewsletterSubscribe(BaseModel):
     email: EmailStr
@@ -312,15 +330,20 @@ class NewsletterSubscribe(BaseModel):
 # --- User & Auth Schemas ---
 class UserBase(BaseModel):
     email: EmailStr
-    full_name: str
-    phone: Optional[str] = None
+    full_name: str = Field(..., min_length=2, max_length=100)
+    phone: Optional[str] = Field(None, max_length=20)
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_phone(v)
 
 class UserCreate(UserBase):
-    password: str
+    password: str = Field(..., min_length=6, max_length=128)
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(..., min_length=1, max_length=128)
     remember: bool = False
 
 class UserResponse(BaseModel):
@@ -340,6 +363,11 @@ class UserProfileUpdate(BaseModel):
     password: Optional[str] = Field(None, min_length=6, max_length=128)
     current_password: Optional[str] = None
 
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_phone(v)
+
 class AdminUserCreate(UserBase):
     password: str = Field(..., min_length=6, max_length=128)
     role: UserRole = UserRole.CLIENT
@@ -350,6 +378,11 @@ class AdminUserUpdate(BaseModel):
     phone: Optional[str] = Field(None, max_length=20)
     role: Optional[UserRole] = None
     password: Optional[str] = Field(None, min_length=6, max_length=128)
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_phone(v)
 
 class TokenResponse(BaseModel):
     access_token: str

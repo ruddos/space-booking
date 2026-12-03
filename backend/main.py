@@ -137,7 +137,8 @@ def calculate_slots(
     tags=["Auth"]
 )
 async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
-    query = select(User).where(User.email == user_data.email)
+    normalized_email = user_data.email.strip().lower()
+    query = select(User).where(func.lower(User.email) == normalized_email)
     result = await db.execute(query)
     existing_user = result.scalar_one_or_none()
 
@@ -148,9 +149,9 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
         )
 
     new_user = User(
-        email=user_data.email,
+        email=normalized_email,
         hashed_password=hash_password(user_data.password),
-        full_name=user_data.full_name,
+        full_name=user_data.full_name.strip(),
         phone=user_data.phone,
         role=UserRole.CLIENT
     )
@@ -169,7 +170,8 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
     tags=["Auth"]
 )
 async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
-    query = select(User).where(User.email == login_data.email)
+    normalized_email = login_data.email.strip().lower()
+    query = select(User).where(func.lower(User.email) == normalized_email)
     result = await db.execute(query)
     user = result.scalar_one_or_none()
 
@@ -187,8 +189,9 @@ async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
     )
     return TokenResponse(access_token=token, token_type="bearer", user=user)
 
-async def _ensure_unique_user_email(db: AsyncSession, email: str, exclude_user_id: Optional[int] = None) -> None:
-    query = select(User).where(User.email == email)
+async def _ensure_unique_user_email(db: AsyncSession, email: str, exclude_user_id: Optional[int] = None) -> str:
+    normalized = email.strip().lower()
+    query = select(User).where(func.lower(User.email) == normalized)
     if exclude_user_id is not None:
         query = query.where(User.id != exclude_user_id)
     if (await db.execute(query)).scalar_one_or_none():
@@ -196,6 +199,7 @@ async def _ensure_unique_user_email(db: AsyncSession, email: str, exclude_user_i
             status_code=status.HTTP_409_CONFLICT,
             detail="Пользователь с таким email уже зарегистрирован"
         )
+    return normalized
 
 
 @app.get(
@@ -223,7 +227,7 @@ async def update_me(
     current_password = updates.pop("current_password", None)
 
     if "email" in updates and updates["email"] is not None:
-        await _ensure_unique_user_email(db, updates["email"], exclude_user_id=current_user.id)
+        updates["email"] = await _ensure_unique_user_email(db, updates["email"], exclude_user_id=current_user.id)
 
     if new_password is not None:
         if current_password is not None and not verify_password(current_password, current_user.hashed_password):
@@ -2201,11 +2205,11 @@ async def admin_create_user(
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    await _ensure_unique_user_email(db, user_data.email)
+    normalized_email = await _ensure_unique_user_email(db, user_data.email)
     new_user = User(
-        email=user_data.email,
+        email=normalized_email,
         hashed_password=hash_password(user_data.password),
-        full_name=user_data.full_name,
+        full_name=user_data.full_name.strip(),
         phone=user_data.phone,
         role=user_data.role,
     )
@@ -2231,7 +2235,7 @@ async def admin_update_user(
     new_password = updates.pop("password", None)
 
     if "email" in updates and updates["email"] is not None:
-        await _ensure_unique_user_email(db, updates["email"], exclude_user_id=user.id)
+        updates["email"] = await _ensure_unique_user_email(db, updates["email"], exclude_user_id=user.id)
 
     if "role" in updates and updates["role"] is not None:
         if user.id == admin.id and updates["role"] != UserRole.ADMIN:

@@ -755,3 +755,50 @@ async def test_payment_lifecycle_receipt_math_pending_review_and_favorites():
                 if obj:
                     await session.delete(obj)
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_input_validation_and_email_normalization():
+    await init_db()
+    ts = int(datetime.now().timestamp() * 1000)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Короткий пароль, пустое имя и кривой телефон -> 422
+        r_short_pwd = await client.post(
+            "/api/auth/register",
+            json={"email": f"v1_{ts}@space.ru", "full_name": "Тест", "password": "1"},
+        )
+        assert r_short_pwd.status_code == 422
+
+        r_empty_name = await client.post(
+            "/api/auth/register",
+            json={"email": f"v2_{ts}@space.ru", "full_name": "", "password": "password123"},
+        )
+        assert r_empty_name.status_code == 422
+
+        r_bad_phone = await client.post(
+            "/api/auth/register",
+            json={"email": f"v3_{ts}@space.ru", "full_name": "Тест", "phone": "abc", "password": "password123"},
+        )
+        assert r_bad_phone.status_code == 422
+
+        # 2. Регистронезависимая проверка дубликата email при регистрации
+        r_dup_case = await client.post(
+            "/api/auth/register",
+            json={"email": "Admin@Space.ru", "full_name": "Дубль", "password": "password123"},
+        )
+        assert r_dup_case.status_code == 400
+
+        # 3. Пустая форма обратной связи -> 422
+        r_contact = await client.post(
+            "/api/contact",
+            json={"name": "", "email": "x@space.ru", "topic": "", "message": ""},
+        )
+        assert r_contact.status_code == 422
+
+        # 4. Отрицательная сумма в промокоде -> 422
+        r_promo = await client.post(
+            "/api/promo/validate",
+            json={"code": "WELCOME", "total_amount": -100},
+        )
+        assert r_promo.status_code == 422
