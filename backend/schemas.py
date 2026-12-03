@@ -333,6 +333,24 @@ class UserResponse(BaseModel):
     
     model_config = ConfigDict(from_attributes=True)
 
+class UserProfileUpdate(BaseModel):
+    full_name: Optional[str] = Field(None, min_length=2, max_length=100)
+    email: Optional[EmailStr] = None
+    phone: Optional[str] = Field(None, max_length=20)
+    password: Optional[str] = Field(None, min_length=6, max_length=128)
+    current_password: Optional[str] = None
+
+class AdminUserCreate(UserBase):
+    password: str = Field(..., min_length=6, max_length=128)
+    role: UserRole = UserRole.CLIENT
+
+class AdminUserUpdate(BaseModel):
+    full_name: Optional[str] = Field(None, min_length=2, max_length=100)
+    email: Optional[EmailStr] = None
+    phone: Optional[str] = Field(None, max_length=20)
+    role: Optional[UserRole] = None
+    password: Optional[str] = Field(None, min_length=6, max_length=128)
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"

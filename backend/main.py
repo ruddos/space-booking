@@ -22,6 +22,7 @@ from schemas import (
     SlotResponse, AvailableSlotsResponse,
     BookingCreate, BookingResponse, BookingStatusUpdate, BookingCancelRequest,
     UserCreate, UserLogin, UserResponse, TokenResponse,
+    UserProfileUpdate, AdminUserCreate, AdminUserUpdate,
     BlogPostResponse, BlogPostCreate, BlogPostUpdate,
     ContactMessageCreate, NewsletterSubscribe,
     ServiceResponse, ServiceCreate, ServiceUpdate,
@@ -181,6 +182,17 @@ async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
     )
     return TokenResponse(access_token=token, token_type="bearer", user=user)
 
+async def _ensure_unique_user_email(db: AsyncSession, email: str, exclude_user_id: Optional[int] = None) -> None:
+    query = select(User).where(User.email == email)
+    if exclude_user_id is not None:
+        query = query.where(User.id != exclude_user_id)
+    if (await db.execute(query)).scalar_one_or_none():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Пользователь с таким email уже зарегистрирован"
+        )
+
+
 @app.get(
     "/api/auth/me",
     response_model=UserResponse,
@@ -188,6 +200,64 @@ async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
 )
 async def get_me(current_user: User = Depends(get_current_user)):
     return current_user
+
+
+@app.patch(
+    "/api/auth/me",
+    response_model=UserResponse,
+    tags=["Auth"]
+)
+async def update_me(
+    profile_data: UserProfileUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Самостоятельное редактирование профиля пользователем без обращения в поддержку"""
+    updates = profile_data.model_dump(exclude_unset=True)
+    new_password = updates.pop("password", None)
+    current_password = updates.pop("current_password", None)
+
+    if "email" in updates and updates["email"] is not None:
+        await _ensure_unique_user_email(db, updates["email"], exclude_user_id=current_user.id)
+
+    if new_password is not None:
+        if current_password is not None and not verify_password(current_password, current_user.hashed_password):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Неверный текущий пароль")
+        current_user.hashed_password = hash_password(new_password)
+
+    for field, value in updates.items():
+        setattr(current_user, field, value)
+
+    await db.commit()
+    await db.refresh(current_user)
+    return current_user
+
+
+@app.delete(
+    "/api/auth/me",
+    tags=["Auth"]
+)
+async def delete_me(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Самостоятельное удаление своего аккаунта пользователем"""
+    if current_user.role == UserRole.ADMIN:
+        other_admins = (
+            await db.execute(
+                select(User.id).where(User.role == UserRole.ADMIN, User.id != current_user.id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if other_admins is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Нельзя удалить единственного администратора"
+            )
+
+    deleted_id = current_user.id
+    await db.delete(current_user)
+    await db.commit()
+    return {"status": "deleted", "id": deleted_id}
 
 # --- 3. Каталог залов и расписание (Rooms & Slots) ---
 
@@ -1724,3 +1794,105 @@ async def admin_delete_blog_post(
     await db.delete(post)
     await db.commit()
     return {"status": "deleted", "id": post_id}
+
+
+# --- 9.5. Admin CRUD: Пользователи (Users) ---
+
+@app.get("/api/admin/users", response_model=List[UserResponse], tags=["Admin"])
+async def admin_list_users(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(User).order_by(User.id.asc()))
+    return res.scalars().all()
+
+
+@app.get("/api/admin/users/{user_id}", response_model=UserResponse, tags=["Admin"])
+async def admin_get_user(
+    user_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(User).where(User.id == user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+    return user
+
+
+@app.post("/api/admin/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
+async def admin_create_user(
+    user_data: AdminUserCreate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    await _ensure_unique_user_email(db, user_data.email)
+    new_user = User(
+        email=user_data.email,
+        hashed_password=hash_password(user_data.password),
+        full_name=user_data.full_name,
+        phone=user_data.phone,
+        role=user_data.role,
+    )
+    db.add(new_user)
+    await db.commit()
+    await db.refresh(new_user)
+    return new_user
+
+
+@app.patch("/api/admin/users/{user_id}", response_model=UserResponse, tags=["Admin"])
+async def admin_update_user(
+    user_id: int,
+    user_data: AdminUserUpdate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(User).where(User.id == user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+
+    updates = user_data.model_dump(exclude_unset=True)
+    new_password = updates.pop("password", None)
+
+    if "email" in updates and updates["email"] is not None:
+        await _ensure_unique_user_email(db, updates["email"], exclude_user_id=user.id)
+
+    if "role" in updates and updates["role"] is not None:
+        if user.id == admin.id and updates["role"] != UserRole.ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Нельзя снять роль администратора с самого себя"
+            )
+
+    if new_password is not None:
+        user.hashed_password = hash_password(new_password)
+
+    for field, value in updates.items():
+        setattr(user, field, value)
+
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+@app.delete("/api/admin/users/{user_id}", tags=["Admin"])
+async def admin_delete_user(
+    user_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    if user_id == admin.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Нельзя удалить свой аккаунт из панели администратора"
+        )
+
+    res = await db.execute(select(User).where(User.id == user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+
+    await db.delete(user)
+    await db.commit()
+    return {"status": "deleted", "id": user_id}

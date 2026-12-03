@@ -342,3 +342,94 @@ async def test_admin_crud_entities():
         b_del = await client.delete(f"/api/admin/blog/posts/{post_id}", headers=admin_headers)
         assert b_del.status_code == 200
         assert b_del.json()["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_user_profile_edit_and_admin_users_crud():
+    await init_db()
+    async with async_session_maker() as session:
+        admin_res = await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))
+        admin = admin_res.scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    ts = int(datetime.now().timestamp() * 1000)
+    transport = ASGITransport(app=app)
+    created_ids = []
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Админ создает пользователя
+            u_create = await client.post(
+                "/api/admin/users",
+                headers=admin_headers,
+                json={
+                    "email": f"u_{ts}@space.ru",
+                    "full_name": "Иван Тестовый",
+                    "phone": "+79990001122",
+                    "password": "password123",
+                    "role": "client",
+                },
+            )
+            assert u_create.status_code == 201
+            uid = u_create.json()["id"]
+            created_ids.append(uid)
+
+            # 2. Сам пользователь редактирует свой профиль через PATCH /api/auth/me
+            u_headers = {
+                "Authorization": f"Bearer {create_access_token({'sub': str(uid), 'email': f'u_{ts}@space.ru', 'role': 'client'})}"
+            }
+            me_upd = await client.patch(
+                "/api/auth/me",
+                headers=u_headers,
+                json={"full_name": "Иван Обновлённый", "phone": "+79990009988"},
+            )
+            assert me_upd.status_code == 200
+            assert me_upd.json()["full_name"] == "Иван Обновлённый"
+            assert me_upd.json()["phone"] == "+79990009988"
+
+            # 3. Админ меняет данные и роль пользователя через PATCH /api/admin/users/{id}
+            adm_upd = await client.patch(
+                f"/api/admin/users/{uid}",
+                headers=admin_headers,
+                json={"full_name": "Иван Админский", "role": "admin"},
+            )
+            assert adm_upd.status_code == 200
+            assert adm_upd.json()["full_name"] == "Иван Админский"
+            assert adm_upd.json()["role"] == "admin"
+
+            # 4. Админ не может удалить сам себя -> 400
+            self_del = await client.delete(f"/api/admin/users/{admin.id}", headers=admin_headers)
+            assert self_del.status_code == 400
+
+            # 5. Админ удаляет тестового пользователя
+            adm_del = await client.delete(f"/api/admin/users/{uid}", headers=admin_headers)
+            assert adm_del.status_code == 200
+            assert adm_del.json()["status"] == "deleted"
+            created_ids.remove(uid)
+
+            # 6. Самостоятельное удаление аккаунта через DELETE /api/auth/me
+            u2_res = await client.post(
+                "/api/auth/register",
+                json={
+                    "email": f"u2_{ts}@space.ru",
+                    "full_name": "Временный Клиент",
+                    "password": "password123",
+                },
+            )
+            assert u2_res.status_code == 201
+            u2_id = u2_res.json()["user"]["id"]
+            created_ids.append(u2_id)
+            u2_headers = {"Authorization": f"Bearer {u2_res.json()['access_token']}"}
+
+            del_me = await client.delete("/api/auth/me", headers=u2_headers)
+            assert del_me.status_code == 200
+            created_ids.remove(u2_id)
+    finally:
+        if created_ids:
+            async with async_session_maker() as session:
+                for uid in created_ids:
+                    u = await session.get(User, uid)
+                    if u:
+                        await session.delete(u)
+                await session.commit()
