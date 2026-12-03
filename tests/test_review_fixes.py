@@ -433,3 +433,72 @@ async def test_user_profile_edit_and_admin_users_crud():
                     if u:
                         await session.delete(u)
                 await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_backend_filters_search_and_sorting():
+    await init_db()
+    async with async_session_maker() as session:
+        admin_res = await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))
+        admin = admin_res.scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Каталог: фильтр по площади area_range=l (>100 м2)
+        res_area = await client.get("/api/rooms", params={"area_range": "l"})
+        assert res_area.status_code == 200
+        rooms_l = res_area.json()
+        assert len(rooms_l) > 0
+        assert all(r["area"] > 100 for r in rooms_l)
+
+        # 2. Каталог: фильтр по особенностям (features=cyclorama,makeup)
+        res_feat = await client.get("/api/rooms", params=[("features", "cyclorama"), ("features", "makeup")])
+        assert res_feat.status_code == 200
+        rooms_feat = res_feat.json()
+        assert len(rooms_feat) > 0
+        for r in rooms_feat:
+            text_blob = (r.get("description") or "").lower() + " " + " ".join(a["name"].lower() for a in r["amenities"])
+            assert "циклорам" in text_blob
+            assert "грим" in text_blob
+
+        # 3. Каталог: поиск по адресу
+        res_addr = await client.get("/api/rooms", params={"search": "Большая Садовая"})
+        assert res_addr.status_code == 200
+        assert any("Большая Садовая" in r["address"] for r in res_addr.json())
+
+        # 4. Каталог: сортировка cheap / expensive
+        res_cheap = await client.get("/api/rooms", params={"sort": "cheap"})
+        assert res_cheap.status_code == 200
+        prices_cheap = [r["price_per_hour"] for r in res_cheap.json()]
+        assert prices_cheap == sorted(prices_cheap)
+
+        res_exp = await client.get("/api/rooms", params={"sort": "expensive"})
+        assert res_exp.status_code == 200
+        prices_exp = [r["price_per_hour"] for r in res_exp.json()]
+        assert prices_exp == sorted(prices_exp, reverse=True)
+
+        # 5. Блог и услуги: поиск
+        res_blog = await client.get("/api/blog/posts", params={"search": "циклорам"})
+        assert res_blog.status_code == 200
+        assert len(res_blog.json()) >= 1
+
+        res_svc = await client.get("/api/services", params={"category": "equipment"})
+        assert res_svc.status_code == 200
+        assert all(s["category"] == "equipment" for s in res_svc.json())
+
+        # 6. Админка: фильтрация залов, броней и пользователей на бэке
+        res_adm_rooms = await client.get("/api/admin/rooms", headers=admin_headers, params={"search": "Moody"})
+        assert res_adm_rooms.status_code == 200
+        assert any(r["name"] == "Moody" for r in res_adm_rooms.json())
+
+        res_adm_users = await client.get("/api/admin/users", headers=admin_headers, params={"role": "admin", "search": "admin@"})
+        assert res_adm_users.status_code == 200
+        assert len(res_adm_users.json()) >= 1
+        assert all(u["role"] == "admin" for u in res_adm_users.json())
+
+        res_adm_bookings = await client.get("/api/admin/bookings", headers=admin_headers, params={"status": "cancelled"})
+        assert res_adm_bookings.status_code == 200
+        assert all(b["status"] == "cancelled" for b in res_adm_bookings.json())

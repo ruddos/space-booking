@@ -1,3 +1,4 @@
+import math
 import random
 import uuid
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from database import init_db, get_db, engine
 from models import (
     Room, RoomAmenity, Schedule, Booking, BookingStatus,
     User, UserRole, Review, Favorite, BlogPost, ContactMessage,
-    Studio, Service, BookingService, PromoCode, Payment, PaymentStatus,
+    Studio, Service, ServiceCategory, BookingService, PromoCode, Payment, PaymentStatus,
     PaymentMethod, BookingStatusLog, Notification
 )
 from schemas import (
@@ -261,13 +262,102 @@ async def delete_me(
 
 # --- 3. Каталог залов и расписание (Rooms & Slots) ---
 
+ROOM_FEATURE_KEYWORDS = {
+    "cyclorama": ["циклорам"],
+    "daylight": ["дневн", "окна"],
+    "makeup": ["грим"],
+    "flash": ["импульс", "profoto", "godox"],
+    "parking": ["парков"],
+    "pets": ["животн"],
+}
+
+
+def _apply_room_filters(
+    query,
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+    min_price: Optional[int] = None,
+    max_price: Optional[int] = None,
+    capacity: Optional[int] = None,
+    min_area: Optional[int] = None,
+    max_area: Optional[int] = None,
+    area_range: Optional[List[str]] = None,
+    features: Optional[List[str]] = None,
+    sort: Optional[str] = None,
+):
+    if category and category != "Все":
+        query = query.where(Room.category.ilike(f"%{category}%"))
+
+    if search and search.strip():
+        search_term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                Room.name.ilike(search_term),
+                Room.description.ilike(search_term),
+                Room.metro.ilike(search_term),
+                Room.address.ilike(search_term),
+            )
+        )
+
+    if min_price is not None:
+        query = query.where(Room.price_per_hour >= min_price)
+    if max_price is not None:
+        query = query.where(Room.price_per_hour <= max_price)
+    if capacity is not None:
+        query = query.where(Room.capacity >= capacity)
+    if min_area is not None:
+        query = query.where(Room.area >= min_area)
+    if max_area is not None:
+        query = query.where(Room.area <= max_area)
+
+    if area_range:
+        area_tokens = [t.strip().lower() for item in area_range for t in item.split(",") if t.strip()]
+        area_conds = []
+        for token in area_tokens:
+            if token == "s":
+                area_conds.append(Room.area < 50)
+            elif token == "m":
+                area_conds.append(and_(Room.area >= 50, Room.area <= 100))
+            elif token == "l":
+                area_conds.append(Room.area > 100)
+        if area_conds:
+            query = query.where(or_(*area_conds))
+
+    if features:
+        feature_tokens = [t.strip().lower() for item in features for t in item.split(",") if t.strip()]
+        for feat in feature_tokens:
+            keywords = ROOM_FEATURE_KEYWORDS.get(feat, [feat])
+            kw_conds = []
+            for kw in keywords:
+                pattern = f"%{kw}%"
+                kw_conds.append(Room.description.ilike(pattern))
+                kw_conds.append(Room.amenities.any(RoomAmenity.name.ilike(pattern)))
+            query = query.where(or_(*kw_conds))
+
+    if sort == "cheap":
+        query = query.order_by(Room.price_per_hour.asc(), Room.id.asc())
+    elif sort == "expensive":
+        query = query.order_by(Room.price_per_hour.desc(), Room.id.asc())
+    elif sort == "rating":
+        query = query.order_by(Room.rating.desc(), Room.reviews_count.desc(), Room.id.asc())
+    else:
+        query = query.order_by(Room.id.asc())
+
+    return query
+
+
 @app.get("/api/rooms", response_model=List[RoomResponse], tags=["Rooms"])
 async def get_rooms(
     category: Optional[str] = Query(None, description="Категория: Фотостудия, Залы, Коворкинги"),
-    search: Optional[str] = Query(None, description="Поиск по названию, описанию или метро"),
+    search: Optional[str] = Query(None, description="Поиск по названию, описанию, метро или адресу"),
     min_price: Optional[int] = Query(None, description="Минимальная цена за час"),
     max_price: Optional[int] = Query(None, description="Максимальная цена за час"),
     capacity: Optional[int] = Query(None, description="Вместимость от N человек"),
+    min_area: Optional[int] = Query(None, description="Минимальная площадь (м2)"),
+    max_area: Optional[int] = Query(None, description="Максимальная площадь (м2)"),
+    area_range: Optional[List[str]] = Query(None, description="Диапазоны площади: s (<50), m (50-100), l (>100)"),
+    features: Optional[List[str]] = Query(None, description="Особенности/оснащение: cyclorama, daylight, makeup, flash, parking, pets"),
+    sort: Optional[str] = Query("rec", description="Сортировка: rec, cheap, expensive, rating"),
     only_available_today: bool = Query(False, description="Только залы со свободными слотами сегодня"),
     slot_date: Optional[date] = Query(None, alias="date", description="Дата для расчета доступных слотов"),
     db: AsyncSession = Depends(get_db)
@@ -277,28 +367,19 @@ async def get_rooms(
         .options(selectinload(Room.amenities), selectinload(Room.schedules))
         .where(Room.is_active == True)
     )
-
-    if category and category != "Все":
-        query = query.where(Room.category.ilike(f"%{category}%"))
-
-    if search:
-        search_term = f"%{search}%"
-        query = query.where(
-            or_(
-                Room.name.ilike(search_term),
-                Room.description.ilike(search_term),
-                Room.metro.ilike(search_term)
-            )
-        )
-
-    if min_price is not None:
-        query = query.where(Room.price_per_hour >= min_price)
-
-    if max_price is not None:
-        query = query.where(Room.price_per_hour <= max_price)
-
-    if capacity is not None:
-        query = query.where(Room.capacity >= capacity)
+    query = _apply_room_filters(
+        query,
+        category=category,
+        search=search,
+        min_price=min_price,
+        max_price=max_price,
+        capacity=capacity,
+        min_area=min_area,
+        max_area=max_area,
+        area_range=area_range,
+        features=features,
+        sort=sort,
+    )
 
     result = await db.execute(query)
     rooms = result.scalars().all()
@@ -332,6 +413,15 @@ async def get_rooms(
         room_dict = RoomResponse.model_validate(room).model_dump()
         room_dict["today_available_slots"] = today_free_slots
         response_rooms.append(RoomResponse(**room_dict))
+
+    if not sort or sort == "rec":
+        response_rooms.sort(
+            key=lambda r: (
+                len(r.today_available_slots) > 0,
+                (r.rating or 0.0) * math.log((r.reviews_count or 0) + 1),
+            ),
+            reverse=True,
+        )
 
     return response_rooms
 
@@ -559,9 +649,23 @@ async def get_room_reviews(
 # --- Услуги, Промокоды и Калькулятор цен (Enterprise) ---
 
 @app.get("/api/services", response_model=List[ServiceResponse], tags=["Services"])
-async def get_services(db: AsyncSession = Depends(get_db)):
+async def get_services(
+    category: Optional[ServiceCategory] = Query(None, description="Фильтр по категории услуги"),
+    search: Optional[str] = Query(None, description="Поиск по названию или описанию услуги"),
+    is_per_hour: Optional[bool] = Query(None, description="Почасовая оплата"),
+    db: AsyncSession = Depends(get_db)
+):
     """Получение каталога платных дополнительных услуг и оборудования"""
-    res = await db.execute(select(Service).where(Service.is_active == True))
+    query = select(Service).where(Service.is_active == True)
+    if category is not None:
+        query = query.where(Service.category == category)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(or_(Service.name.ilike(term), Service.description.ilike(term)))
+    if is_per_hour is not None:
+        query = query.where(Service.is_per_hour == is_per_hour)
+    query = query.order_by(Service.id.asc())
+    res = await db.execute(query)
     return res.scalars().all()
 
 @app.post("/api/promo/validate", response_model=PromoValidateResponse, tags=["Promo"])
@@ -811,6 +915,8 @@ async def create_booking(
 @app.get("/api/bookings/my", response_model=List[BookingResponse], tags=["Bookings"])
 async def get_my_bookings(
     tab: Optional[str] = Query(None, description="Фильтр для личного кабинета: upcoming, past, cancelled"),
+    booking_status: Optional[BookingStatus] = Query(None, alias="status", description="Фильтр по точному статусу"),
+    search: Optional[str] = Query(None, description="Поиск по номеру брони, залу, имени или телефону"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -839,6 +945,20 @@ async def get_my_bookings(
         )
     elif tab == "cancelled":
         query = query.where(Booking.status == BookingStatus.CANCELLED)
+
+    if booking_status is not None:
+        query = query.where(Booking.status == booking_status)
+
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                Booking.booking_number.ilike(term),
+                Booking.contact_name.ilike(term),
+                Booking.contact_phone.ilike(term),
+                Booking.room.has(Room.name.ilike(term)),
+            )
+        )
 
     query = query.order_by(Booking.start_time.desc())
     res = await db.execute(query)
@@ -1174,11 +1294,15 @@ async def remove_from_favorites(
 @app.get("/api/blog/posts", response_model=List[BlogPostResponse], tags=["Blog"])
 async def get_blog_posts(
     category: Optional[str] = Query(None, description="Категория: Гайды, Свет, Мероприятия, Владельцам"),
+    search: Optional[str] = Query(None, description="Поиск по заголовку или описанию"),
     db: AsyncSession = Depends(get_db)
 ):
     query = select(BlogPost).order_by(BlogPost.is_featured.desc(), BlogPost.created_at.desc())
     if category and category != "Все":
         query = query.where(BlogPost.category.ilike(f"%{category}%"))
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(or_(BlogPost.title.ilike(term), BlogPost.description.ilike(term)))
     res = await db.execute(query)
     return res.scalars().all()
 
@@ -1209,15 +1333,18 @@ async def subscribe_newsletter(
 
 @app.get("/api/notifications", response_model=List[NotificationResponse], tags=["Notifications"])
 async def get_my_notifications(
+    is_read: Optional[bool] = Query(None, description="Фильтр по прочитанности"),
+    notif_type: Optional[str] = Query(None, alias="type", description="Тип уведомления"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Получение списка персональных уведомлений пользователя"""
-    query = (
-        select(Notification)
-        .where(Notification.user_id == current_user.id)
-        .order_by(Notification.created_at.desc())
-    )
+    query = select(Notification).where(Notification.user_id == current_user.id)
+    if is_read is not None:
+        query = query.where(Notification.is_read == is_read)
+    if notif_type and notif_type.strip():
+        query = query.where(Notification.type == notif_type.strip())
+    query = query.order_by(Notification.created_at.desc())
     res = await db.execute(query)
     return res.scalars().all()
 
@@ -1293,6 +1420,12 @@ async def get_admin_stats(
 
 @app.get("/api/admin/bookings", response_model=List[BookingResponse], tags=["Admin"])
 async def get_all_bookings(
+    booking_status: Optional[BookingStatus] = Query(None, alias="status", description="Фильтр по статусу: pending, confirmed, completed, cancelled"),
+    search: Optional[str] = Query(None, description="Поиск по номеру, клиенту, телефону, email или залу"),
+    room_id: Optional[int] = Query(None, description="Фильтр по залу"),
+    user_id: Optional[int] = Query(None, description="Фильтр по пользователю"),
+    date_from: Optional[date] = Query(None, description="Начало периода (YYYY-MM-DD)"),
+    date_to: Optional[date] = Query(None, description="Конец периода (YYYY-MM-DD)"),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
@@ -1303,8 +1436,32 @@ async def get_all_bookings(
             selectinload(Booking.room).selectinload(Room.amenities),
             selectinload(Booking.review)
         )
-        .order_by(Booking.created_at.desc())
     )
+
+    if booking_status is not None:
+        query = query.where(Booking.status == booking_status)
+    if room_id is not None:
+        query = query.where(Booking.room_id == room_id)
+    if user_id is not None:
+        query = query.where(Booking.user_id == user_id)
+    if date_from is not None:
+        query = query.where(Booking.start_time >= datetime.combine(date_from, time.min))
+    if date_to is not None:
+        query = query.where(Booking.start_time <= datetime.combine(date_to, time.max))
+
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                Booking.booking_number.ilike(term),
+                Booking.contact_name.ilike(term),
+                Booking.contact_phone.ilike(term),
+                Booking.room.has(Room.name.ilike(term)),
+                Booking.user.has(or_(User.full_name.ilike(term), User.email.ilike(term))),
+            )
+        )
+
+    query = query.order_by(Booking.created_at.desc())
     res = await db.execute(query)
     return res.scalars().all()
 
@@ -1466,12 +1623,35 @@ async def restore_booking(
 
 @app.get("/api/admin/rooms", response_model=List[RoomResponse], tags=["Admin"])
 async def admin_list_rooms(
+    category: Optional[str] = Query(None, description="Фильтр по категории"),
+    search: Optional[str] = Query(None, description="Поиск по названию, району, адресу или описанию"),
+    is_active: Optional[bool] = Query(None, description="Фильтр активности площадки"),
+    min_price: Optional[int] = Query(None),
+    max_price: Optional[int] = Query(None),
+    min_area: Optional[int] = Query(None),
+    max_area: Optional[int] = Query(None),
+    area_range: Optional[List[str]] = Query(None),
+    features: Optional[List[str]] = Query(None),
+    sort: Optional[str] = Query(None),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    res = await db.execute(
-        select(Room).options(selectinload(Room.amenities)).order_by(Room.id.asc())
+    query = select(Room).options(selectinload(Room.amenities))
+    if is_active is not None:
+        query = query.where(Room.is_active == is_active)
+    query = _apply_room_filters(
+        query,
+        category=category,
+        search=search,
+        min_price=min_price,
+        max_price=max_price,
+        min_area=min_area,
+        max_area=max_area,
+        area_range=area_range,
+        features=features,
+        sort=sort,
     )
+    res = await db.execute(query)
     return res.scalars().all()
 
 
@@ -1581,10 +1761,22 @@ async def admin_delete_room(
 
 @app.get("/api/admin/services", response_model=List[ServiceResponse], tags=["Admin"])
 async def admin_list_services(
+    category: Optional[ServiceCategory] = Query(None, description="Фильтр по категории услуги"),
+    search: Optional[str] = Query(None, description="Поиск по названию или описанию"),
+    is_active: Optional[bool] = Query(None, description="Фильтр активности"),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    res = await db.execute(select(Service).order_by(Service.id.asc()))
+    query = select(Service)
+    if category is not None:
+        query = query.where(Service.category == category)
+    if is_active is not None:
+        query = query.where(Service.is_active == is_active)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(or_(Service.name.ilike(term), Service.description.ilike(term)))
+    query = query.order_by(Service.id.asc())
+    res = await db.execute(query)
     return res.scalars().all()
 
 
@@ -1650,10 +1842,18 @@ async def admin_delete_service(
 
 @app.get("/api/admin/promo-codes", response_model=List[PromoCodeResponse], tags=["Admin"])
 async def admin_list_promo_codes(
+    search: Optional[str] = Query(None, description="Поиск по коду промокода"),
+    is_active: Optional[bool] = Query(None, description="Фильтр активности"),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    res = await db.execute(select(PromoCode).order_by(PromoCode.id.desc()))
+    query = select(PromoCode)
+    if is_active is not None:
+        query = query.where(PromoCode.is_active == is_active)
+    if search and search.strip():
+        query = query.where(PromoCode.code.ilike(f"%{search.strip()}%"))
+    query = query.order_by(PromoCode.id.desc())
+    res = await db.execute(query)
     return res.scalars().all()
 
 
@@ -1740,10 +1940,19 @@ async def admin_delete_promo_code(
 
 @app.get("/api/admin/blog/posts", response_model=List[BlogPostResponse], tags=["Admin"])
 async def admin_list_blog_posts(
+    category: Optional[str] = Query(None, description="Фильтр по категории"),
+    search: Optional[str] = Query(None, description="Поиск по заголовку или описанию"),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    res = await db.execute(select(BlogPost).order_by(BlogPost.created_at.desc()))
+    query = select(BlogPost)
+    if category and category != "Все":
+        query = query.where(BlogPost.category.ilike(f"%{category}%"))
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(or_(BlogPost.title.ilike(term), BlogPost.description.ilike(term)))
+    query = query.order_by(BlogPost.created_at.desc())
+    res = await db.execute(query)
     return res.scalars().all()
 
 
@@ -1800,10 +2009,25 @@ async def admin_delete_blog_post(
 
 @app.get("/api/admin/users", response_model=List[UserResponse], tags=["Admin"])
 async def admin_list_users(
+    search: Optional[str] = Query(None, description="Поиск по имени, email или телефону"),
+    role: Optional[UserRole] = Query(None, description="Фильтр по роли: client, admin"),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    res = await db.execute(select(User).order_by(User.id.asc()))
+    query = select(User)
+    if role is not None:
+        query = query.where(User.role == role)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                User.full_name.ilike(term),
+                User.email.ilike(term),
+                User.phone.ilike(term),
+            )
+        )
+    query = query.order_by(User.id.asc())
+    res = await db.execute(query)
     return res.scalars().all()
 
 
