@@ -23,6 +23,8 @@ from schemas import (
     RoomCreate, RoomUpdate, RoomResponse, RoomDetailResponse,
     SlotResponse, AvailableSlotsResponse,
     BookingCreate, BookingResponse, BookingStatusUpdate, BookingCancelRequest,
+    RefundPreviewResponse, ScheduleResponse, ScheduleItemUpdate,
+    ContactMessageResponse,
     UserCreate, UserLogin, UserResponse, TokenResponse,
     UserProfileUpdate, AdminUserCreate, AdminUserUpdate,
     BlogPostResponse, BlogPostCreate, BlogPostUpdate,
@@ -2275,3 +2277,221 @@ async def admin_delete_user(
     await db.delete(user)
     await db.commit()
     return {"status": "deleted", "id": user_id}
+
+
+# --- 9.6. Дополнительные сценарии: предпросмотр возврата, аудит, расписания, обращения и модерация отзывов ---
+
+@app.get("/api/bookings/{booking_id}/refund-preview", response_model=RefundPreviewResponse, tags=["Bookings"])
+async def preview_booking_refund(
+    booking_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Предпросмотр условий и суммы возврата перед отменой бронирования"""
+    await sync_completed_bookings(db)
+    res = await db.execute(
+        select(Booking).options(selectinload(Booking.payments)).where(Booking.id == booking_id)
+    )
+    booking = res.scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Бронирование не найдено")
+
+    if booking.user_id != current_user.id and current_user.role != UserRole.ADMIN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нет прав на просмотр возврата")
+
+    is_paid = any(p.status == PaymentStatus.PAID for p in booking.payments)
+
+    if booking.status == BookingStatus.CANCELLED:
+        return RefundPreviewResponse(
+            booking_id=booking.id,
+            status=booking.status,
+            can_cancel=False,
+            reason_if_blocked="Бронирование уже отменено",
+            is_paid=is_paid,
+            refund_percent=0,
+            refund_amount=0,
+            description="Бронирование уже отменено",
+        )
+    if booking.status == BookingStatus.COMPLETED or booking.end_time <= datetime.now():
+        return RefundPreviewResponse(
+            booking_id=booking.id,
+            status=booking.status,
+            can_cancel=False,
+            reason_if_blocked="Нельзя отменить уже прошедшую или завершенную запись",
+            is_paid=is_paid,
+            refund_percent=0,
+            refund_amount=0,
+            description="Отмена прошедших записей недоступна",
+        )
+
+    if not is_paid:
+        return RefundPreviewResponse(
+            booking_id=booking.id,
+            status=booking.status,
+            can_cancel=True,
+            is_paid=False,
+            refund_percent=0,
+            refund_amount=0,
+            description="Бронирование еще не оплачено, удержания отсутствуют",
+        )
+
+    pct, amt, desc = calculate_cancellation_refund(booking.start_time, booking.total_price)
+    return RefundPreviewResponse(
+        booking_id=booking.id,
+        status=booking.status,
+        can_cancel=True,
+        is_paid=True,
+        refund_percent=pct,
+        refund_amount=amt,
+        description=desc,
+    )
+
+
+@app.get("/api/admin/bookings/{booking_id}/logs", response_model=List[BookingStatusLogResponse], tags=["Admin"])
+async def admin_get_booking_logs(
+    booking_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """Журнал аудита переходов статусов конкретного бронирования"""
+    b_res = await db.execute(select(Booking.id).where(Booking.id == booking_id))
+    if not b_res.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Бронирование не найдено")
+
+    res = await db.execute(
+        select(BookingStatusLog)
+        .where(BookingStatusLog.booking_id == booking_id)
+        .order_by(BookingStatusLog.created_at.asc(), BookingStatusLog.id.asc())
+    )
+    return res.scalars().all()
+
+
+@app.get("/api/admin/rooms/{room_id}/schedules", response_model=List[ScheduleResponse], tags=["Admin"])
+async def admin_get_room_schedules(
+    room_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    room = (await db.execute(select(Room).where(Room.id == room_id))).scalar_one_or_none()
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Площадка не найдена")
+
+    res = await db.execute(
+        select(Schedule).where(Schedule.room_id == room_id).order_by(Schedule.day_of_week.asc())
+    )
+    return res.scalars().all()
+
+
+@app.put("/api/admin/rooms/{room_id}/schedules", response_model=List[ScheduleResponse], tags=["Admin"])
+async def admin_replace_room_schedules(
+    room_id: int,
+    items: List[ScheduleItemUpdate],
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """Обновление расписания работы площадки по дням недели (неуказанные дни становятся выходными)"""
+    room = (
+        await db.execute(select(Room).options(selectinload(Room.schedules)).where(Room.id == room_id))
+    ).scalar_one_or_none()
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Площадка не найдена")
+
+    seen_days = set()
+    for item in items:
+        if item.day_of_week in seen_days:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Дни недели не должны повторяться")
+        if item.open_time >= item.close_time:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Время открытия должно быть раньше закрытия")
+        seen_days.add(item.day_of_week)
+
+    room.schedules.clear()
+    for item in items:
+        room.schedules.append(
+            Schedule(
+                room_id=room.id,
+                day_of_week=item.day_of_week,
+                open_time=item.open_time,
+                close_time=item.close_time,
+            )
+        )
+
+    await db.commit()
+    res = await db.execute(
+        select(Schedule).where(Schedule.room_id == room_id).order_by(Schedule.day_of_week.asc())
+    )
+    return res.scalars().all()
+
+
+@app.get("/api/admin/contact-messages", response_model=List[ContactMessageResponse], tags=["Admin"])
+async def admin_list_contact_messages(
+    search: Optional[str] = Query(None, description="Поиск по имени, email, теме или тексту"),
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    query = select(ContactMessage)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                ContactMessage.name.ilike(term),
+                ContactMessage.email.ilike(term),
+                ContactMessage.topic.ilike(term),
+                ContactMessage.message.ilike(term),
+            )
+        )
+    query = query.order_by(ContactMessage.created_at.desc(), ContactMessage.id.desc())
+    res = await db.execute(query)
+    return res.scalars().all()
+
+
+@app.delete("/api/admin/contact-messages/{msg_id}", tags=["Admin"])
+async def admin_delete_contact_message(
+    msg_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    msg = (await db.execute(select(ContactMessage).where(ContactMessage.id == msg_id))).scalar_one_or_none()
+    if not msg:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Обращение не найдено")
+
+    await db.delete(msg)
+    await db.commit()
+    return {"status": "deleted", "id": msg_id}
+
+
+async def _delete_review_and_recalc(db: AsyncSession, review: Review) -> dict:
+    room_id = review.room_id
+    review_id = review.id
+    await db.delete(review)
+    await db.commit()
+    await recalc_room_rating(db, room_id)
+    return {"status": "deleted", "id": review_id}
+
+
+@app.delete("/api/reviews/{review_id}", tags=["Reviews"])
+async def delete_my_review(
+    review_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    review = (await db.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Отзыв не найден")
+
+    if review.user_id != current_user.id and current_user.role != UserRole.ADMIN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нет прав на удаление этого отзыва")
+
+    return await _delete_review_and_recalc(db, review)
+
+
+@app.delete("/api/admin/reviews/{review_id}", tags=["Admin"])
+async def admin_delete_review(
+    review_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    review = (await db.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Отзыв не найден")
+
+    return await _delete_review_and_recalc(db, review)

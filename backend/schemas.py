@@ -400,3 +400,30 @@ class AdminStatsResponse(BaseModel):
     today_bookings: int
     revenue: int
     revenue_rule: str = "Выручка рассчитывается только по завершённым записям (status=completed)"
+
+
+class RefundPreviewResponse(BaseModel):
+    booking_id: int
+    status: BookingStatus
+    can_cancel: bool
+    reason_if_blocked: Optional[str] = None
+    is_paid: bool
+    refund_percent: int
+    refund_amount: int
+    description: str
+
+
+class ScheduleItemUpdate(BaseModel):
+    day_of_week: int = Field(..., ge=0, le=6)
+    open_time: time
+    close_time: time
+
+
+class ContactMessageResponse(BaseModel):
+    id: int
+    name: str
+    email: str
+    topic: str
+    message: str
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)

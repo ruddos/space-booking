@@ -802,3 +802,154 @@ async def test_input_validation_and_email_normalization():
             json={"code": "WELCOME", "total_amount": -100},
         )
         assert r_promo.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_additional_scenarios_refund_logs_schedules_contacts_and_reviews():
+    await init_db()
+    async with async_session_maker() as session:
+        admin_res = await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))
+        admin = admin_res.scalar_one()
+        client_res = await session.execute(select(User).where(User.role == UserRole.CLIENT).limit(1))
+        client_user = client_res.scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    client_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(client_user.id), 'email': client_user.email, 'role': 'client'})}"
+    }
+
+    ts = int(datetime.now().timestamp() * 1000)
+    future_day = (datetime.now() + timedelta(days=25)).strftime("%Y-%m-%d")
+    temp_room_id = None
+    temp_booking_id = None
+    temp_past_booking_id = None
+
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Расписание зала (создаем временный зал, меняем ему график)
+            r_room = await client.post(
+                "/api/admin/rooms",
+                headers=admin_headers,
+                json={"name": f"SchedRoom-{ts}", "price_per_hour": 2000, "capacity": 5},
+            )
+            assert r_room.status_code == 201
+            temp_room_id = r_room.json()["id"]
+
+            r_sched_bad = await client.put(
+                f"/api/admin/rooms/{temp_room_id}/schedules",
+                headers=admin_headers,
+                json=[{"day_of_week": 0, "open_time": "18:00:00", "close_time": "10:00:00"}],
+            )
+            assert r_sched_bad.status_code == 400
+
+            r_sched_ok = await client.put(
+                f"/api/admin/rooms/{temp_room_id}/schedules",
+                headers=admin_headers,
+                json=[
+                    {"day_of_week": d, "open_time": "10:00:00", "close_time": "20:00:00"}
+                    for d in range(7)
+                ],
+            )
+            assert r_sched_ok.status_code == 200
+            assert len(r_sched_ok.json()) == 7
+
+            # 2. Предпросмотр возврата + аудит-лог брони
+            r_book = await client.post(
+                "/api/bookings",
+                headers=client_headers,
+                json={
+                    "room_id": temp_room_id,
+                    "start_time": f"{future_day}T12:00:00",
+                    "end_time": f"{future_day}T14:00:00",
+                },
+            )
+            assert r_book.status_code == 201
+            temp_booking_id = r_book.json()["id"]
+
+            # Пока не оплачена -> is_paid=False, refund_amount=0
+            r_prev_unpaid = await client.get(f"/api/bookings/{temp_booking_id}/refund-preview", headers=client_headers)
+            assert r_prev_unpaid.status_code == 200
+            assert r_prev_unpaid.json()["is_paid"] is False
+            assert r_prev_unpaid.json()["refund_amount"] == 0
+
+            # Оплачиваем -> is_paid=True, refund_percent=100
+            assert (await client.post(f"/api/bookings/{temp_booking_id}/pay", headers=client_headers)).status_code == 200
+            r_prev_paid = await client.get(f"/api/bookings/{temp_booking_id}/refund-preview", headers=client_headers)
+            assert r_prev_paid.status_code == 200
+            assert r_prev_paid.json()["is_paid"] is True
+            assert r_prev_paid.json()["refund_percent"] == 100
+
+            # Журнал аудита в админке содержит создание и оплату
+            r_logs = await client.get(f"/api/admin/bookings/{temp_booking_id}/logs", headers=admin_headers)
+            assert r_logs.status_code == 200
+            assert len(r_logs.json()) >= 2
+
+            # 3. Обращения из формы обратной связи в админке
+            r_c_post = await client.post(
+                "/api/contact",
+                json={"name": "Ольга", "email": "olga@space.ru", "topic": f"Тема {ts}", "message": "Подскажите по парковке"},
+            )
+            assert r_c_post.status_code == 201
+
+            r_c_list = await client.get(
+                "/api/admin/contact-messages",
+                headers=admin_headers,
+                params={"search": f"Тема {ts}"},
+            )
+            assert r_c_list.status_code == 200
+            msgs = r_c_list.json()
+            assert len(msgs) == 1
+            msg_id = msgs[0]["id"]
+
+            r_c_del = await client.delete(f"/api/admin/contact-messages/{msg_id}", headers=admin_headers)
+            assert r_c_del.status_code == 200
+
+            # 4. Создание и удаление отзыва с пересчетом рейтинга
+            async with async_session_maker() as session:
+                pb = Booking(
+                    user_id=client_user.id,
+                    room_id=temp_room_id,
+                    booking_number=f"RMOD-{ts}",
+                    start_time=datetime.now() - timedelta(days=2, hours=2),
+                    end_time=datetime.now() - timedelta(days=2),
+                    status=BookingStatus.CONFIRMED,
+                    total_price=4000,
+                )
+                session.add(pb)
+                await session.commit()
+                temp_past_booking_id = pb.id
+
+            r_rev = await client.post(
+                f"/api/rooms/{temp_room_id}/reviews",
+                headers=client_headers,
+                json={"booking_id": temp_past_booking_id, "rating": 5, "text": "Отличный зал для теста удаления отзыва"},
+            )
+            assert r_rev.status_code == 201
+            rev_id = r_rev.json()["id"]
+
+            r_room_rated = await client.get(f"/api/rooms/{temp_room_id}")
+            assert r_room_rated.json()["reviews_count"] == 1
+            assert r_room_rated.json()["rating"] == 5.0
+
+            r_rev_del = await client.delete(f"/api/reviews/{rev_id}", headers=client_headers)
+            assert r_rev_del.status_code == 200
+
+            r_room_unrated = await client.get(f"/api/rooms/{temp_room_id}")
+            assert r_room_unrated.json()["reviews_count"] == 0
+            assert r_room_unrated.json()["rating"] == 0.0
+    finally:
+        async with async_session_maker() as session:
+            for bid in (temp_booking_id, temp_past_booking_id):
+                if bid:
+                    b = await session.get(Booking, bid)
+                    if b:
+                        await session.delete(b)
+            await session.commit()
+            if temp_room_id:
+                r = await session.get(Room, temp_room_id)
+                if r:
+                    await session.delete(r)
+                await session.commit()
