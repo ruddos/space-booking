@@ -219,3 +219,126 @@ async def test_cancellation_reason_past_forbidden_and_restore_rules():
                 if obj:
                     await session.delete(obj)
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_admin_crud_entities():
+    await init_db()
+    async with async_session_maker() as session:
+        admin_res = await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))
+        admin = admin_res.scalar_one()
+
+        client_res = await session.execute(select(User).where(User.role == UserRole.CLIENT).limit(1))
+        client_user = client_res.scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    client_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(client_user.id), 'email': client_user.email, 'role': 'client'})}"
+    }
+
+    ts = int(datetime.now().timestamp() * 1000)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Клиент не может создавать зал -> 403
+        forbidden_res = await client.post(
+            "/api/admin/rooms",
+            headers=client_headers,
+            json={"name": "Nope", "price_per_hour": 1000, "capacity": 5},
+        )
+        assert forbidden_res.status_code == 403
+
+        # 1. Room CRUD
+        r_create = await client.post(
+            "/api/admin/rooms",
+            headers=admin_headers,
+            json={
+                "name": f"TestRoom-{ts}",
+                "category": "Фотостудия",
+                "price_per_hour": 3000,
+                "capacity": 12,
+                "area": 75,
+                "amenities": ["Циклорама", "Гримёрка"],
+            },
+        )
+        assert r_create.status_code == 201
+        room_id = r_create.json()["id"]
+        assert len(r_create.json()["amenities"]) == 2
+
+        r_update = await client.patch(
+            f"/api/admin/rooms/{room_id}",
+            headers=admin_headers,
+            json={"price_per_hour": 3500, "amenities": ["Парковка"]},
+        )
+        assert r_update.status_code == 200
+        assert r_update.json()["price_per_hour"] == 3500
+        assert [a["name"] for a in r_update.json()["amenities"]] == ["Парковка"]
+
+        r_del = await client.delete(f"/api/admin/rooms/{room_id}", headers=admin_headers)
+        assert r_del.status_code == 200
+        assert r_del.json()["status"] == "deleted"
+
+        # 2. Service CRUD
+        s_create = await client.post(
+            "/api/admin/services",
+            headers=admin_headers,
+            json={"name": f"Дым-{ts}", "category": "equipment", "price": 900, "is_per_hour": False},
+        )
+        assert s_create.status_code == 201
+        svc_id = s_create.json()["id"]
+
+        s_upd = await client.patch(
+            f"/api/admin/services/{svc_id}",
+            headers=admin_headers,
+            json={"price": 1200},
+        )
+        assert s_upd.status_code == 200
+        assert s_upd.json()["price"] == 1200
+
+        s_del = await client.delete(f"/api/admin/services/{svc_id}", headers=admin_headers)
+        assert s_del.status_code == 200
+        assert s_del.json()["status"] == "deleted"
+
+        # 3. PromoCode CRUD
+        p_create = await client.post(
+            "/api/admin/promo-codes",
+            headers=admin_headers,
+            json={"code": f"test{ts}", "discount_percent": 20, "max_uses": 10},
+        )
+        assert p_create.status_code == 201
+        assert p_create.json()["code"] == f"TEST{ts}"
+        promo_id = p_create.json()["id"]
+
+        p_upd = await client.patch(
+            f"/api/admin/promo-codes/{promo_id}",
+            headers=admin_headers,
+            json={"discount_percent": 25},
+        )
+        assert p_upd.status_code == 200
+        assert p_upd.json()["discount_percent"] == 25
+
+        p_del = await client.delete(f"/api/admin/promo-codes/{promo_id}", headers=admin_headers)
+        assert p_del.status_code == 200
+        assert p_del.json()["status"] == "deleted"
+
+        # 4. BlogPost CRUD
+        b_create = await client.post(
+            "/api/admin/blog/posts",
+            headers=admin_headers,
+            json={"title": f"Пост {ts}", "category": "Гайды", "description": "Полезный текст для статьи"},
+        )
+        assert b_create.status_code == 201
+        post_id = b_create.json()["id"]
+
+        b_upd = await client.patch(
+            f"/api/admin/blog/posts/{post_id}",
+            headers=admin_headers,
+            json={"title": f"Обновленный пост {ts}"},
+        )
+        assert b_upd.status_code == 200
+        assert b_upd.json()["title"] == f"Обновленный пост {ts}"
+
+        b_del = await client.delete(f"/api/admin/blog/posts/{post_id}", headers=admin_headers)
+        assert b_del.status_code == 200
+        assert b_del.json()["status"] == "deleted"

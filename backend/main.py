@@ -18,12 +18,15 @@ from models import (
     PaymentMethod, BookingStatusLog, Notification
 )
 from schemas import (
-    RoomCreate, RoomResponse, RoomDetailResponse,
+    RoomCreate, RoomUpdate, RoomResponse, RoomDetailResponse,
     SlotResponse, AvailableSlotsResponse,
     BookingCreate, BookingResponse, BookingStatusUpdate, BookingCancelRequest,
     UserCreate, UserLogin, UserResponse, TokenResponse,
-    BlogPostResponse, ContactMessageCreate, NewsletterSubscribe,
-    ServiceResponse, PromoValidateRequest, PromoValidateResponse,
+    BlogPostResponse, BlogPostCreate, BlogPostUpdate,
+    ContactMessageCreate, NewsletterSubscribe,
+    ServiceResponse, ServiceCreate, ServiceUpdate,
+    PromoValidateRequest, PromoValidateResponse,
+    PromoCodeCreate, PromoCodeUpdate, PromoCodeResponse,
     PriceCalculationRequest, PriceCalculationResponse,
     PaymentResponse, BookingStatusLogResponse, NotificationResponse,
     ReviewCreate, ReviewResponse, LatestReviewResponse,
@@ -1387,3 +1390,337 @@ async def restore_booking(
     await db.commit()
     await db.refresh(booking)
     return booking
+
+
+# --- 9.1. Admin CRUD: Площадки (Rooms) ---
+
+@app.get("/api/admin/rooms", response_model=List[RoomResponse], tags=["Admin"])
+async def admin_list_rooms(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(
+        select(Room).options(selectinload(Room.amenities)).order_by(Room.id.asc())
+    )
+    return res.scalars().all()
+
+
+@app.post("/api/admin/rooms", response_model=RoomResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
+async def admin_create_room(
+    room_data: RoomCreate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    new_room = Room(
+        name=room_data.name,
+        studio_id=room_data.studio_id,
+        category=room_data.category,
+        description=room_data.description,
+        price_per_hour=room_data.price_per_hour,
+        capacity=room_data.capacity,
+        area=room_data.area,
+        metro=room_data.metro,
+        address=room_data.address,
+        image_url=room_data.image_url,
+        is_active=room_data.is_active,
+    )
+    db.add(new_room)
+    await db.flush()
+
+    for am in room_data.amenities:
+        am_name = am.strip()
+        if am_name:
+            db.add(RoomAmenity(room_id=new_room.id, name=am_name))
+
+    # Расписание по умолчанию на всю неделю (09:00 - 22:00), чтобы зал сразу был доступен для брони
+    for dow in range(7):
+        db.add(Schedule(
+            room_id=new_room.id,
+            day_of_week=dow,
+            open_time=time(9, 0),
+            close_time=time(22, 0),
+        ))
+
+    await db.commit()
+    res = await db.execute(
+        select(Room).options(selectinload(Room.amenities)).where(Room.id == new_room.id)
+    )
+    return res.scalar_one()
+
+
+@app.patch("/api/admin/rooms/{room_id}", response_model=RoomResponse, tags=["Admin"])
+async def admin_update_room(
+    room_id: int,
+    room_data: RoomUpdate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(
+        select(Room).options(selectinload(Room.amenities)).where(Room.id == room_id)
+    )
+    room = res.scalar_one_or_none()
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Площадка не найдена")
+
+    updates = room_data.model_dump(exclude_unset=True)
+    amenities_list = updates.pop("amenities", None)
+
+    for field, value in updates.items():
+        setattr(room, field, value)
+
+    if amenities_list is not None:
+        room.amenities.clear()
+        for am in amenities_list:
+            am_name = am.strip()
+            if am_name:
+                room.amenities.append(RoomAmenity(room_id=room.id, name=am_name))
+
+    await db.commit()
+    res = await db.execute(
+        select(Room).options(selectinload(Room.amenities)).where(Room.id == room.id)
+    )
+    return res.scalar_one()
+
+
+@app.delete("/api/admin/rooms/{room_id}", tags=["Admin"])
+async def admin_delete_room(
+    room_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(Room).where(Room.id == room_id))
+    room = res.scalar_one_or_none()
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Площадка не найдена")
+
+    has_bookings = (
+        await db.execute(select(Booking.id).where(Booking.room_id == room_id).limit(1))
+    ).scalar_one_or_none()
+
+    if has_bookings is not None:
+        room.is_active = False
+        await db.commit()
+        return {"status": "deactivated", "id": room_id}
+
+    await db.delete(room)
+    await db.commit()
+    return {"status": "deleted", "id": room_id}
+
+
+# --- 9.2. Admin CRUD: Услуги (Services) ---
+
+@app.get("/api/admin/services", response_model=List[ServiceResponse], tags=["Admin"])
+async def admin_list_services(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(Service).order_by(Service.id.asc()))
+    return res.scalars().all()
+
+
+@app.post("/api/admin/services", response_model=ServiceResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
+async def admin_create_service(
+    service_data: ServiceCreate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    new_service = Service(**service_data.model_dump())
+    db.add(new_service)
+    await db.commit()
+    await db.refresh(new_service)
+    return new_service
+
+
+@app.patch("/api/admin/services/{service_id}", response_model=ServiceResponse, tags=["Admin"])
+async def admin_update_service(
+    service_id: int,
+    service_data: ServiceUpdate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(Service).where(Service.id == service_id))
+    svc = res.scalar_one_or_none()
+    if not svc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Услуга не найдена")
+
+    for field, value in service_data.model_dump(exclude_unset=True).items():
+        setattr(svc, field, value)
+
+    await db.commit()
+    await db.refresh(svc)
+    return svc
+
+
+@app.delete("/api/admin/services/{service_id}", tags=["Admin"])
+async def admin_delete_service(
+    service_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(Service).where(Service.id == service_id))
+    svc = res.scalar_one_or_none()
+    if not svc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Услуга не найдена")
+
+    used = (
+        await db.execute(select(BookingService.id).where(BookingService.service_id == service_id).limit(1))
+    ).scalar_one_or_none()
+
+    if used is not None:
+        svc.is_active = False
+        await db.commit()
+        return {"status": "deactivated", "id": service_id}
+
+    await db.delete(svc)
+    await db.commit()
+    return {"status": "deleted", "id": service_id}
+
+
+# --- 9.3. Admin CRUD: Промокоды (PromoCodes) ---
+
+@app.get("/api/admin/promo-codes", response_model=List[PromoCodeResponse], tags=["Admin"])
+async def admin_list_promo_codes(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(PromoCode).order_by(PromoCode.id.desc()))
+    return res.scalars().all()
+
+
+@app.post("/api/admin/promo-codes", response_model=PromoCodeResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
+async def admin_create_promo_code(
+    promo_data: PromoCodeCreate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    normalized_code = promo_data.code.strip().upper()
+    existing = await db.execute(select(PromoCode).where(PromoCode.code == normalized_code))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Промокод с таким кодом уже существует")
+
+    new_promo = PromoCode(
+        code=normalized_code,
+        discount_percent=promo_data.discount_percent,
+        max_discount=promo_data.max_discount,
+        max_uses=promo_data.max_uses,
+        is_active=promo_data.is_active,
+    )
+    db.add(new_promo)
+    await db.commit()
+    await db.refresh(new_promo)
+    return new_promo
+
+
+@app.patch("/api/admin/promo-codes/{promo_id}", response_model=PromoCodeResponse, tags=["Admin"])
+async def admin_update_promo_code(
+    promo_id: int,
+    promo_data: PromoCodeUpdate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(PromoCode).where(PromoCode.id == promo_id))
+    promo = res.scalar_one_or_none()
+    if not promo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Промокод не найден")
+
+    updates = promo_data.model_dump(exclude_unset=True)
+    if "code" in updates and updates["code"] is not None:
+        normalized_code = updates["code"].strip().upper()
+        dup = await db.execute(
+            select(PromoCode).where(PromoCode.code == normalized_code, PromoCode.id != promo_id)
+        )
+        if dup.scalar_one_or_none():
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Промокод с таким кодом уже существует")
+        updates["code"] = normalized_code
+
+    for field, value in updates.items():
+        setattr(promo, field, value)
+
+    await db.commit()
+    await db.refresh(promo)
+    return promo
+
+
+@app.delete("/api/admin/promo-codes/{promo_id}", tags=["Admin"])
+async def admin_delete_promo_code(
+    promo_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(PromoCode).where(PromoCode.id == promo_id))
+    promo = res.scalar_one_or_none()
+    if not promo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Промокод не найден")
+
+    used = (
+        await db.execute(select(Booking.id).where(Booking.promo_code_id == promo_id).limit(1))
+    ).scalar_one_or_none()
+
+    if used is not None:
+        promo.is_active = False
+        await db.commit()
+        return {"status": "deactivated", "id": promo_id}
+
+    await db.delete(promo)
+    await db.commit()
+    return {"status": "deleted", "id": promo_id}
+
+
+# --- 9.4. Admin CRUD: Блог (BlogPosts) ---
+
+@app.get("/api/admin/blog/posts", response_model=List[BlogPostResponse], tags=["Admin"])
+async def admin_list_blog_posts(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(BlogPost).order_by(BlogPost.created_at.desc()))
+    return res.scalars().all()
+
+
+@app.post("/api/admin/blog/posts", response_model=BlogPostResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
+async def admin_create_blog_post(
+    post_data: BlogPostCreate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    post = BlogPost(**post_data.model_dump())
+    db.add(post)
+    await db.commit()
+    await db.refresh(post)
+    return post
+
+
+@app.patch("/api/admin/blog/posts/{post_id}", response_model=BlogPostResponse, tags=["Admin"])
+async def admin_update_blog_post(
+    post_id: int,
+    post_data: BlogPostUpdate,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(BlogPost).where(BlogPost.id == post_id))
+    post = res.scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
+
+    for field, value in post_data.model_dump(exclude_unset=True).items():
+        setattr(post, field, value)
+
+    await db.commit()
+    await db.refresh(post)
+    return post
+
+
+@app.delete("/api/admin/blog/posts/{post_id}", tags=["Admin"])
+async def admin_delete_blog_post(
+    post_id: int,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(BlogPost).where(BlogPost.id == post_id))
+    post = res.scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
+
+    await db.delete(post)
+    await db.commit()
+    return {"status": "deleted", "id": post_id}

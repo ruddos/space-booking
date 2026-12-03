@@ -1,7 +1,7 @@
 from datetime import datetime, time
 from typing import Optional, List
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from models import UserRole, BookingStatus
+from models import UserRole, BookingStatus, ServiceCategory
 
 # --- Amenity Schemas ---
 class AmenityBase(BaseModel):
@@ -80,6 +80,22 @@ class RoomBase(BaseModel):
 
 class RoomCreate(RoomBase):
     amenities: List[str] = []
+    studio_id: Optional[int] = None
+    is_active: bool = True
+
+class RoomUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    category: Optional[str] = None
+    description: Optional[str] = None
+    price_per_hour: Optional[int] = Field(None, gt=0)
+    capacity: Optional[int] = Field(None, gt=0)
+    area: Optional[int] = Field(None, gt=0)
+    metro: Optional[str] = None
+    address: Optional[str] = None
+    image_url: Optional[str] = None
+    studio_id: Optional[int] = None
+    is_active: Optional[bool] = None
+    amenities: Optional[List[str]] = None
 
 class RoomResponse(RoomBase):
     id: int
@@ -144,6 +160,47 @@ class ServiceResponse(BaseModel):
     is_per_hour: bool
     description: Optional[str] = None
     is_active: bool
+    model_config = ConfigDict(from_attributes=True)
+
+class ServiceCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    category: ServiceCategory = ServiceCategory.EQUIPMENT
+    price: int = Field(..., ge=0)
+    is_per_hour: bool = False
+    description: Optional[str] = Field(None, max_length=255)
+    is_active: bool = True
+
+class ServiceUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=100)
+    category: Optional[ServiceCategory] = None
+    price: Optional[int] = Field(None, ge=0)
+    is_per_hour: Optional[bool] = None
+    description: Optional[str] = Field(None, max_length=255)
+    is_active: Optional[bool] = None
+
+class PromoCodeCreate(BaseModel):
+    code: str = Field(..., min_length=2, max_length=50)
+    discount_percent: int = Field(..., ge=1, le=100)
+    max_discount: Optional[int] = Field(None, ge=0)
+    max_uses: int = Field(100, ge=1)
+    is_active: bool = True
+
+class PromoCodeUpdate(BaseModel):
+    code: Optional[str] = Field(None, min_length=2, max_length=50)
+    discount_percent: Optional[int] = Field(None, ge=1, le=100)
+    max_discount: Optional[int] = Field(None, ge=0)
+    max_uses: Optional[int] = Field(None, ge=1)
+    is_active: Optional[bool] = None
+
+class PromoCodeResponse(BaseModel):
+    id: int
+    code: str
+    discount_percent: int
+    max_discount: Optional[int] = None
+    max_uses: int
+    current_uses: int
+    is_active: bool
+    created_at: datetime
     model_config = ConfigDict(from_attributes=True)
 
 class PromoValidateRequest(BaseModel):
@@ -225,6 +282,22 @@ class BlogPostResponse(BaseModel):
     is_featured: bool
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
+
+class BlogPostCreate(BaseModel):
+    title: str = Field(..., min_length=3, max_length=255)
+    category: str = Field(..., min_length=2, max_length=50)
+    read_time: str = "5 мин"
+    description: str = Field(..., min_length=5)
+    image_url: Optional[str] = None
+    is_featured: bool = False
+
+class BlogPostUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=3, max_length=255)
+    category: Optional[str] = Field(None, min_length=2, max_length=50)
+    read_time: Optional[str] = None
+    description: Optional[str] = Field(None, min_length=5)
+    image_url: Optional[str] = None
+    is_featured: Optional[bool] = None
 
 # --- Contact & Newsletter Schemas (Экран 08 & 09) ---
 class ContactMessageCreate(BaseModel):
