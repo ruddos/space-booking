@@ -258,3 +258,15 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+
+
+class AdminStatsResponse(BaseModel):
+    total_bookings: int
+    active_bookings: int
+    pending_bookings: int
+    confirmed_bookings: int
+    completed_bookings: int
+    cancelled_bookings: int
+    today_bookings: int
+    revenue: int
+    revenue_rule: str = "Выручка рассчитывается только по завершённым записям (status=completed)"

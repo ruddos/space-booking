@@ -16,6 +16,7 @@ class UserRole(str, enum.Enum):
 class BookingStatus(str, enum.Enum):
     PENDING = "pending"
     CONFIRMED = "confirmed"
+    COMPLETED = "completed"
     CANCELLED = "cancelled"
 
 class PaymentStatus(str, enum.Enum):

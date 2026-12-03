@@ -13,6 +13,16 @@ engine = create_async_engine(DATABASE_URL, echo=True)
 async_session_maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 async def init_db():
+    async with engine.connect() as conn:
+        autocommit_conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        type_exists = await autocommit_conn.execute(
+            text("SELECT 1 FROM pg_type WHERE typname = 'bookingstatus'")
+        )
+        if type_exists.scalar():
+            await autocommit_conn.execute(
+                text("ALTER TYPE bookingstatus ADD VALUE IF NOT EXISTS 'COMPLETED'")
+            )
+
     async with engine.begin() as conn:
         # Создаем все новые таблицы (включая favorites и reviews)
         await conn.run_sync(Base.metadata.create_all)

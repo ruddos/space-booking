@@ -26,12 +26,14 @@ from schemas import (
     ServiceResponse, PromoValidateRequest, PromoValidateResponse,
     PriceCalculationRequest, PriceCalculationResponse,
     PaymentResponse, BookingStatusLogResponse, NotificationResponse,
-    ReviewCreate, ReviewResponse, LatestReviewResponse
+    ReviewCreate, ReviewResponse, LatestReviewResponse,
+    AdminStatsResponse
 )
 from services.pricing_service import calculate_pricing_breakdown
 from services.booking_service import (
-    calculate_cancellation_refund, check_overbooking, 
-    generate_booking_number, generate_payment_number
+    calculate_cancellation_refund, check_overbooking,
+    generate_booking_number, generate_payment_number,
+    sync_completed_bookings
 )
 from auth import (
     hash_password, verify_password,
@@ -379,6 +381,7 @@ async def create_room_review(
     db: AsyncSession = Depends(get_db)
 ):
     """Оставить отзыв о зале по завершенной брони"""
+    await sync_completed_bookings(db)
     room_res = await db.execute(select(Room).where(Room.id == room_id, Room.is_active == True))
     room = room_res.scalar_one_or_none()
     if not room:
@@ -738,6 +741,7 @@ async def get_my_bookings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    await sync_completed_bookings(db)
     query = (
         select(Booking)
         .options(
@@ -749,9 +753,17 @@ async def get_my_bookings(
 
     now = datetime.now()
     if tab == "upcoming":
-        query = query.where(Booking.status != BookingStatus.CANCELLED, Booking.start_time >= now)
+        query = query.where(
+            Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+            Booking.end_time >= now
+        )
     elif tab == "past":
-        query = query.where(Booking.status != BookingStatus.CANCELLED, Booking.end_time < now)
+        query = query.where(
+            or_(
+                Booking.status == BookingStatus.COMPLETED,
+                and_(Booking.status != BookingStatus.CANCELLED, Booking.end_time < now)
+            )
+        )
     elif tab == "cancelled":
         query = query.where(Booking.status == BookingStatus.CANCELLED)
 
@@ -1125,11 +1137,43 @@ async def mark_all_notifications_read(
 
 # --- 9. Административная панель (Admin) ---
 
+@app.get("/api/admin/stats", response_model=AdminStatsResponse, tags=["Admin"])
+async def get_admin_stats(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    await sync_completed_bookings(db)
+    res = await db.execute(select(Booking))
+    bookings = res.scalars().all()
+    today_str = date.today()
+
+    pending_cnt = sum(1 for b in bookings if b.status == BookingStatus.PENDING)
+    confirmed_cnt = sum(1 for b in bookings if b.status == BookingStatus.CONFIRMED)
+    completed_cnt = sum(1 for b in bookings if b.status == BookingStatus.COMPLETED)
+    cancelled_cnt = sum(1 for b in bookings if b.status == BookingStatus.CANCELLED)
+    revenue = sum(b.total_price for b in bookings if b.status == BookingStatus.COMPLETED)
+    today_cnt = sum(
+        1 for b in bookings
+        if b.status != BookingStatus.CANCELLED and b.start_time.date() == today_str
+    )
+
+    return AdminStatsResponse(
+        total_bookings=len(bookings),
+        active_bookings=pending_cnt + confirmed_cnt,
+        pending_bookings=pending_cnt,
+        confirmed_bookings=confirmed_cnt,
+        completed_bookings=completed_cnt,
+        cancelled_bookings=cancelled_cnt,
+        today_bookings=today_cnt,
+        revenue=revenue,
+    )
+
 @app.get("/api/admin/bookings", response_model=List[BookingResponse], tags=["Admin"])
 async def get_all_bookings(
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
+    await sync_completed_bookings(db)
     query = (
         select(Booking)
         .options(

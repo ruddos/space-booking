@@ -49,3 +49,31 @@ async def check_overbooking(session: AsyncSession, room_id: int, start_time: dat
     result = await session.execute(query)
     conflicts = result.scalars().all()
     return len(conflicts) > 0
+
+
+async def sync_completed_bookings(session: AsyncSession) -> int:
+    """
+    Переводит подтвержденные записи (CONFIRMED), время окончания которых уже прошло
+    (end_time <= now), в статус завершенных (COMPLETED).
+    """
+    now = datetime.now()
+    query = select(Booking).where(
+        Booking.status == BookingStatus.CONFIRMED,
+        Booking.end_time <= now,
+    )
+    result = await session.execute(query)
+    finished = result.scalars().all()
+    if not finished:
+        return 0
+
+    for booking in finished:
+        booking.status = BookingStatus.COMPLETED
+        session.add(BookingStatusLog(
+            booking_id=booking.id,
+            old_status=BookingStatus.CONFIRMED.value,
+            new_status=BookingStatus.COMPLETED.value,
+            comment="Запись автоматически завершена по истечении времени бронирования"
+        ))
+
+    await session.commit()
+    return len(finished)
