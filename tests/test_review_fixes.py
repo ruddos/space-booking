@@ -637,3 +637,121 @@ async def test_promo_services_interval_slots_and_reviews_fixes():
                 if obj:
                     await session.delete(obj)
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_payment_lifecycle_receipt_math_pending_review_and_favorites():
+    await init_db()
+    async with async_session_maker() as session:
+        user_res = await session.execute(select(User).where(User.role == UserRole.CLIENT).limit(1))
+        client_user = user_res.scalar_one()
+        room_res = await session.execute(select(Room).where(Room.is_active == True).limit(1))
+        room = room_res.scalar_one()
+
+        ts = int(datetime.now().timestamp() * 1000)
+        hourly_svc = Service(name=f"HourlySvc{ts}", category=ServiceCategory.EQUIPMENT, price=500, is_per_hour=True, is_active=True)
+        promo = PromoCode(code=f"RCP{ts}", discount_percent=10, max_uses=5, current_uses=0, is_active=True)
+        past_pending = Booking(
+            user_id=client_user.id,
+            room_id=room.id,
+            booking_number=f"PRV-{ts}",
+            start_time=datetime.now() - timedelta(days=3, hours=2),
+            end_time=datetime.now() - timedelta(days=3),
+            status=BookingStatus.PENDING,
+            total_price=3000,
+        )
+        session.add_all([hourly_svc, promo, past_pending])
+        await session.commit()
+        svc_id, promo_id, past_pend_id = hourly_svc.id, promo.id, past_pending.id
+
+    u_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(client_user.id), 'email': client_user.email, 'role': 'client'})}"
+    }
+    # Будний день через ~3 недели (подбираем среду)
+    base_day = datetime.now() + timedelta(days=20)
+    while base_day.weekday() != 2:
+        base_day += timedelta(days=1)
+    day_str = base_day.strftime("%Y-%m-%d")
+
+    booking_id = None
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Создание брони на 4 часа с почасовой услугой и промокодом -> статус pending
+            r_create = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{day_str}T10:00:00",
+                    "end_time": f"{day_str}T14:00:00",
+                    "service_ids": [svc_id],
+                    "promo_code": f"RCP{ts}",
+                },
+            )
+            assert r_create.status_code == 201
+            booking_id = r_create.json()["id"]
+            assert r_create.json()["status"] == "pending"
+
+            # 2. Неверный способ оплаты -> 400
+            r_bad_pay = await client.post(
+                f"/api/bookings/{booking_id}/pay?payment_method=crypto",
+                headers=u_headers,
+            )
+            assert r_bad_pay.status_code == 400
+
+            # 3. Успешная оплата через sbp -> confirmed
+            r_pay = await client.post(
+                f"/api/bookings/{booking_id}/pay?payment_method=sbp",
+                headers=u_headers,
+            )
+            assert r_pay.status_code == 200
+            assert r_pay.json()["payment"]["payment_method"] == "sbp"
+
+            # 4. Повторная оплата той же брони -> 400
+            r_pay_again = await client.post(
+                f"/api/bookings/{booking_id}/pay?payment_method=card",
+                headers=u_headers,
+            )
+            assert r_pay_again.status_code == 400
+
+            # 5. Чек: сумма строк должна сходиться с total_amount даже при скидках и почасовых услугах
+            r_rec = await client.get(f"/api/bookings/{booking_id}/receipt", headers=u_headers)
+            assert r_rec.status_code == 200
+            rec = r_rec.json()
+            assert rec["payment"]["is_paid"] is True
+            assert sum(it["total_price"] for it in rec["items"]) == rec["total_amount"]
+
+            # 6. Отмена -> последующая попытка оплаты отмененной брони -> 400
+            r_canc = await client.patch(
+                f"/api/bookings/{booking_id}/cancel",
+                headers=u_headers,
+                json={"reason": "Отменяем тест"},
+            )
+            assert r_canc.status_code == 200
+            r_pay_canc = await client.post(f"/api/bookings/{booking_id}/pay", headers=u_headers)
+            assert r_pay_canc.status_code == 400
+
+            # 7. Нельзя оставить отзыв на прошедшую неоплаченную (pending) бронь -> 400
+            r_rev = await client.post(
+                f"/api/rooms/{room.id}/reviews",
+                headers=u_headers,
+                json={"booking_id": past_pend_id, "rating": 5, "text": "Попытка отзыва без оплаты брони"},
+            )
+            assert r_rev.status_code == 400
+
+            # 8. Добавление несуществующего зала в избранное -> 404 (не 500)
+            r_fav = await client.post("/api/favorites/999999", headers=u_headers)
+            assert r_fav.status_code == 404
+    finally:
+        async with async_session_maker() as session:
+            for bid in (booking_id, past_pend_id):
+                if bid:
+                    b = await session.get(Booking, bid)
+                    if b:
+                        await session.delete(b)
+            for cls, oid in ((Service, svc_id), (PromoCode, promo_id)):
+                obj = await session.get(cls, oid)
+                if obj:
+                    await session.delete(obj)
+            await session.commit()

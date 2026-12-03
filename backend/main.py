@@ -568,6 +568,9 @@ async def create_room_review(
     if booking.status == BookingStatus.CANCELLED:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя оставить отзыв на отмененную бронь")
 
+    if booking.status == BookingStatus.PENDING:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя оставить отзыв на неоплаченную бронь")
+
     if booking.end_time > datetime.now():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Отзыв можно оставить после посещения")
 
@@ -904,7 +907,7 @@ async def create_booking(
         promo_code_id=promo_obj.id if promo_obj else None,
         start_time=start_time,
         end_time=end_time,
-        status=BookingStatus.CONFIRMED,
+        status=BookingStatus.PENDING,
         total_price=total_price,
         discount_amount=pricing["promo_discount_amount"] + pricing["duration_discount_amount"],
         additional_services=", ".join(booking_data.additional_services) if booking_data.additional_services else None,
@@ -924,32 +927,32 @@ async def create_booking(
             price_at_booking=svc.price
         ))
 
-    # Создание записи в таблице платежей (PENDING)
+    # Создание записи в таблице платежей (ожидает оплаты через /pay)
     db.add(Payment(
         payment_number=generate_payment_number(),
         booking_id=new_booking.id,
         amount=total_price,
-        status=PaymentStatus.PAID,  # по умолчанию при создании отмечаем оплаченным
+        status=PaymentStatus.PENDING,
         payment_method=PaymentMethod.CARD,
-        transaction_id=f"TX-{uuid.uuid4().hex[:10].upper()}",
-        paid_at=datetime.utcnow()
+        transaction_id=None,
+        paid_at=None
     ))
 
     # Запись в журнал аудита (BookingStatusLog)
     db.add(BookingStatusLog(
         booking_id=new_booking.id,
         old_status=None,
-        new_status=BookingStatus.CONFIRMED.value,
+        new_status=BookingStatus.PENDING.value,
         changed_by_user_id=current_user.id,
-        comment="Бронирование успешно создано клиентом"
+        comment="Бронирование создано клиентом, ожидает оплаты"
     ))
 
     # Создание уведомления для клиента
     db.add(Notification(
         user_id=current_user.id,
         title="Бронирование создано",
-        message=f"Зал «{room.name}» забронирован на {start_time.strftime('%d.%m.%Y %H:%M')}. Номер: {booking_code}",
-        type="success"
+        message=f"Зал «{room.name}» забронирован на {start_time.strftime('%d.%m.%Y %H:%M')}. Номер: {booking_code}. Ожидает оплаты.",
+        type="info"
     ))
 
     await db.commit()
@@ -1052,18 +1055,26 @@ async def _cancel_booking_with_reason(
 ) -> None:
     """Общая логика отмены будущей записи с обязательной причиной, возвратом оплаты и логом."""
     old_status = booking.status.value
-    refund_pct, refund_amt, refund_desc = calculate_cancellation_refund(booking.start_time, booking.total_price)
+
+    pay_res = await db.execute(
+        select(Payment).where(Payment.booking_id == booking.id)
+    )
+    payments = pay_res.scalars().all()
+    paid_payment = next((p for p in payments if p.status == PaymentStatus.PAID), None)
+
+    if paid_payment:
+        refund_pct, refund_amt, refund_desc = calculate_cancellation_refund(booking.start_time, booking.total_price)
+        paid_payment.status = PaymentStatus.REFUNDED
+        refund_msg = f"{refund_desc}. Возврат: {refund_amt} ₽ ({refund_pct}%)"
+    else:
+        for p in payments:
+            if p.status == PaymentStatus.PENDING:
+                p.status = PaymentStatus.FAILED
+        refund_msg = "Бронирование не было оплачено, возврат не требуется"
 
     booking.status = BookingStatus.CANCELLED
     booking.cancellation_reason = reason
     booking.cancelled_at = datetime.utcnow()
-
-    pay_res = await db.execute(
-        select(Payment).where(Payment.booking_id == booking.id, Payment.status == PaymentStatus.PAID)
-    )
-    payment = pay_res.scalars().first()
-    if payment:
-        payment.status = PaymentStatus.REFUNDED
 
     if booking.promo_code_id:
         promo_res = await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id))
@@ -1076,13 +1087,13 @@ async def _cancel_booking_with_reason(
         old_status=old_status,
         new_status=BookingStatus.CANCELLED.value,
         changed_by_user_id=actor_user_id,
-        comment=f"Отменено. Причина: {reason}. {refund_desc}. Возврат: {refund_amt} ₽ ({refund_pct}%)"
+        comment=f"Отменено. Причина: {reason}. {refund_msg}."
     ))
 
     db.add(Notification(
         user_id=booking.user_id,
         title="Бронирование отменено",
-        message=f"Бронь {booking.booking_number} отменена. Причина: {reason}. {refund_desc}. Сумма возврата: {refund_amt} ₽.",
+        message=f"Бронь {booking.booking_number} отменена. Причина: {reason}. {refund_msg}.",
         type="warning"
     ))
 
@@ -1136,11 +1147,26 @@ async def cancel_booking(
 @app.post("/api/bookings/{booking_id}/pay", tags=["Payments"])
 async def pay_booking(
     booking_id: int,
-    payment_method: str = Query("card", description="card, sbp, invoice"),
+    payment_method: str = Query("card", description="card, sbp, invoice, cash"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Проведение оплаты бронирования через платежный шлюз (симуляция транзакции)"""
+    await sync_completed_bookings(db)
+
+    method_map = {
+        "card": PaymentMethod.CARD,
+        "sbp": PaymentMethod.SBP,
+        "invoice": PaymentMethod.INVOICE,
+        "cash": PaymentMethod.CASH,
+    }
+    method_enum = method_map.get(payment_method.strip().lower())
+    if not method_enum:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Недопустимый способ оплаты. Доступны: card, sbp, invoice, cash"
+        )
+
     query = select(Booking).where(Booking.id == booking_id)
     res = await db.execute(query)
     booking = res.scalar_one_or_none()
@@ -1150,19 +1176,25 @@ async def pay_booking(
     if booking.user_id != current_user.id and current_user.role != UserRole.ADMIN:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нет прав на оплату этой брони")
 
-    # Ищем существующий платеж или создаем
+    if booking.status == BookingStatus.CANCELLED:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя оплатить отменённое бронирование")
+
+    if booking.status == BookingStatus.COMPLETED or booking.end_time <= datetime.now():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Нельзя оплатить уже прошедшее или завершённое бронирование"
+        )
+
     p_query = select(Payment).where(Payment.booking_id == booking.id)
     p_res = await db.execute(p_query)
     payment = p_res.scalars().first()
 
-    method_enum = PaymentMethod.CARD
-    if payment_method.lower() == "sbp":
-        method_enum = PaymentMethod.SBP
-    elif payment_method.lower() == "invoice":
-        method_enum = PaymentMethod.INVOICE
+    if booking.status == BookingStatus.CONFIRMED or (payment and payment.status == PaymentStatus.PAID):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Бронирование уже оплачено")
 
     now_utc = datetime.utcnow()
     tx_code = f"TX-{uuid.uuid4().hex[:10].upper()}"
+    old_status = booking.status.value
 
     if not payment:
         payment = Payment(
@@ -1186,10 +1218,10 @@ async def pay_booking(
     # Лог аудита
     db.add(BookingStatusLog(
         booking_id=booking.id,
-        old_status=BookingStatus.PENDING.value,
+        old_status=old_status,
         new_status=BookingStatus.CONFIRMED.value,
         changed_by_user_id=current_user.id,
-        comment=f"Оплата успешно проведена ({payment_method.upper()}). Транзакция: {tx_code}"
+        comment=f"Оплата успешно проведена ({method_enum.value.upper()}). Транзакция: {tx_code}"
     ))
 
     # Уведомление
@@ -1223,6 +1255,7 @@ async def get_booking_receipt(
     db: AsyncSession = Depends(get_db)
 ):
     """Генерация электронного чека / ваучера бронирования"""
+    await sync_completed_bookings(db)
     query = (
         select(Booking)
         .options(
@@ -1242,6 +1275,8 @@ async def get_booking_receipt(
 
     duration_hours = max(1, int((booking.end_time - booking.start_time).total_seconds() // 3600))
     paid_payment = next((p for p in booking.payments if p.status == PaymentStatus.PAID), None)
+    refunded_payment = next((p for p in booking.payments if p.status == PaymentStatus.REFUNDED), None)
+    active_payment = paid_payment or refunded_payment
 
     items = [
         {
@@ -1254,8 +1289,8 @@ async def get_booking_receipt(
     ]
 
     is_weekend = booking.start_time.weekday() in (5, 6)
+    effective_rate = int(booking.room.price_per_hour * 1.15) if is_weekend else booking.room.price_per_hour
     if is_weekend:
-        effective_rate = int(booking.room.price_per_hour * 1.15)
         weekend_surcharge = (effective_rate - booking.room.price_per_hour) * duration_hours
         items.append({
             "name": "Надбавка за выходной день (+15%)",
@@ -1266,18 +1301,58 @@ async def get_booking_receipt(
         })
 
     for bs in booking.services:
+        hours_mult = duration_hours if (bs.service and bs.service.is_per_hour) else 1
+        line_qty = bs.quantity * hours_mult
+        line_total = bs.price_at_booking * line_qty
         items.append({
-            "name": bs.service.name,
-            "quantity": bs.quantity,
+            "name": bs.service.name if bs.service else "Доп. услуга",
+            "quantity": line_qty,
             "unit_price": bs.price_at_booking,
-            "total_price": bs.price_at_booking * bs.quantity,
-            "price": bs.price_at_booking * bs.quantity
+            "total_price": line_total,
+            "price": line_total
         })
+
+    if booking.additional_services:
+        for raw_svc in booking.additional_services.split(","):
+            svc_name = raw_svc.strip()
+            svc_price = ADDITIONAL_SERVICES_PRICING.get(svc_name, 0)
+            if svc_name and svc_price:
+                items.append({
+                    "name": svc_name,
+                    "quantity": 1,
+                    "unit_price": svc_price,
+                    "total_price": svc_price,
+                    "price": svc_price
+                })
+
+    if booking.discount_amount and booking.discount_amount > 0:
+        hall_base = effective_rate * duration_hours
+        duration_disc = int(hall_base * 0.10) if duration_hours >= 4 else 0
+        duration_disc = min(duration_disc, booking.discount_amount)
+        promo_disc = max(0, booking.discount_amount - duration_disc)
+        if duration_disc > 0:
+            items.append({
+                "name": "Скидка за длительность (-10% от 4 ч.)",
+                "quantity": 1,
+                "unit_price": -duration_disc,
+                "total_price": -duration_disc,
+                "price": -duration_disc
+            })
+        if promo_disc > 0:
+            items.append({
+                "name": "Скидка по промокоду",
+                "quantity": 1,
+                "unit_price": -promo_disc,
+                "total_price": -promo_disc,
+                "price": -promo_disc
+            })
 
     return {
         "receipt_number": f"RCP-{booking.booking_number}",
         "issued_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "booking_number": booking.booking_number,
+        "status": booking.status.value,
+        "cancellation_reason": booking.cancellation_reason,
         "studio_name": booking.room.studio.name if booking.room.studio else "SPACE Studios",
         "hall_name": booking.room.name,
         "address": booking.room.address or "Ростов-на-Дону, ул. Большая Садовая, 47",
@@ -1293,10 +1368,11 @@ async def get_booking_receipt(
         "total_amount": booking.total_price,
         "payment": {
             "is_paid": paid_payment is not None,
-            "payment_number": paid_payment.payment_number if paid_payment else None,
-            "payment_method": paid_payment.payment_method.value if paid_payment else None,
-            "transaction_id": paid_payment.transaction_id if paid_payment else None,
-            "paid_at": paid_payment.paid_at.isoformat() if paid_payment and paid_payment.paid_at else None
+            "is_refunded": refunded_payment is not None,
+            "payment_number": active_payment.payment_number if active_payment else None,
+            "payment_method": active_payment.payment_method.value if active_payment else None,
+            "transaction_id": active_payment.transaction_id if active_payment else None,
+            "paid_at": active_payment.paid_at.isoformat() if active_payment and active_payment.paid_at else None
         }
     }
 
@@ -1322,6 +1398,10 @@ async def add_to_favorites(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    room_res = await db.execute(select(Room).where(Room.id == room_id, Room.is_active == True))
+    if not room_res.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Зал не найден")
+
     fav_check = await db.execute(
         select(Favorite).where(Favorite.user_id == current_user.id, Favorite.room_id == room_id)
     )
