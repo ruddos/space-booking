@@ -43,6 +43,8 @@ async def init_db():
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS comment TEXT;",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS contact_name VARCHAR(100);",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(20);",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancellation_reason VARCHAR(500);",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP;",
             "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;",
             "ALTER TABLE reviews ADD COLUMN IF NOT EXISTS booking_id INTEGER REFERENCES bookings(id) ON DELETE CASCADE;",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_reviews_booking_id ON reviews (booking_id) WHERE booking_id IS NOT NULL;"

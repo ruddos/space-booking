@@ -161,6 +161,8 @@ class Booking(Base):
     comment: Mapped[str] = mapped_column(Text, nullable=True)
     contact_name: Mapped[str] = mapped_column(String(100), nullable=True)
     contact_phone: Mapped[str] = mapped_column(String(20), nullable=True)
+    cancellation_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     user: Mapped["User"] = relationship("User", back_populates="bookings")

@@ -120,14 +120,20 @@ class BookingResponse(BaseModel):
     comment: Optional[str] = None
     contact_name: Optional[str] = None
     contact_phone: Optional[str] = None
+    cancellation_reason: Optional[str] = None
+    cancelled_at: Optional[datetime] = None
     created_at: datetime
     room: Optional[RoomResponse] = None
     has_review: bool = False
     
     model_config = ConfigDict(from_attributes=True)
 
+class BookingCancelRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500, description="Причина отмены бронирования")
+
 class BookingStatusUpdate(BaseModel):
     status: BookingStatus
+    cancellation_reason: Optional[str] = Field(None, max_length=500, description="Причина отмены (обязательна при status=cancelled)")
 
 # --- Service & Promo & Payment Schemas ---
 class ServiceResponse(BaseModel):
