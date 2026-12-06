@@ -599,7 +599,9 @@ async def create_room_review(
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Зал не найден")
 
-    booking_res = await db.execute(select(Booking).where(Booking.id == review_data.booking_id))
+    booking_res = await db.execute(
+        select(Booking).options(selectinload(Booking.payments)).where(Booking.id == review_data.booking_id)
+    )
     booking = booking_res.scalar_one_or_none()
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Бронирование не найдено")
@@ -614,6 +616,9 @@ async def create_room_review(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя оставить отзыв на отмененную бронь")
 
     if booking.status == BookingStatus.PENDING:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя оставить отзыв на неоплаченную бронь")
+
+    if booking.payments and not booking.is_paid:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя оставить отзыв на неоплаченную бронь")
 
     if booking.end_time > datetime.now():
@@ -1186,6 +1191,12 @@ async def cancel_booking(
             detail="Нельзя отменить уже прошедшую или завершенную запись"
         )
 
+    if current_user.role != UserRole.ADMIN and booking.start_time <= datetime.now():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Нельзя отменить уже начавшуюся запись"
+        )
+
     reason = cancel_data.reason.strip()
     if len(reason) < 3:
         raise HTTPException(
@@ -1350,7 +1361,8 @@ async def get_booking_receipt(
     duration_hours = max(1, int((booking.end_time - booking.start_time).total_seconds() // 3600))
     paid_payment = next((p for p in booking.payments if p.status == PaymentStatus.PAID), None)
     refunded_payment = next((p for p in booking.payments if p.status == PaymentStatus.REFUNDED), None)
-    active_payment = paid_payment or refunded_payment
+    pending_payment = next((p for p in booking.payments if p.status == PaymentStatus.PENDING), None)
+    active_payment = paid_payment or refunded_payment or pending_payment
 
     items = [
         {
@@ -1443,6 +1455,7 @@ async def get_booking_receipt(
         "payment": {
             "is_paid": paid_payment is not None,
             "is_refunded": refunded_payment is not None,
+            "payment_status": active_payment.status.value if active_payment else None,
             "payment_number": active_payment.payment_number if active_payment else None,
             "payment_method": active_payment.payment_method.value if active_payment else None,
             "transaction_id": active_payment.transaction_id if active_payment else None,
@@ -1684,6 +1697,68 @@ async def get_all_bookings(
     res = await db.execute(query)
     return res.scalars().all()
 
+async def _restore_cancelled_booking(
+    db: AsyncSession,
+    booking: Booking,
+    target_status: BookingStatus,
+    admin_id: int,
+    comment: str,
+) -> None:
+    """Восстанавливает отменённую бронь, проверяя активность площадки, овербукинг, промокод и платежи."""
+    room = (
+        await db.execute(select(Room).where(Room.id == booking.room_id).with_for_update())
+    ).scalar_one_or_none()
+    if not room or not room.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Нельзя восстановить бронь: площадка отключена или удалена",
+        )
+    if await check_overbooking(db, booking.room_id, booking.start_time, booking.end_time):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Выбранное время уже занято другой бронью",
+        )
+
+    old_status = booking.status.value
+    booking.status = target_status
+    booking.cancellation_reason = None
+    booking.cancelled_at = None
+
+    if booking.promo_code_id:
+        promo_obj = (
+            await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id).with_for_update())
+        ).scalar_one_or_none()
+        if promo_obj and promo_obj.current_uses < promo_obj.max_uses:
+            promo_obj.current_uses += 1
+
+    payments = (
+        await db.execute(
+            select(Payment).where(Payment.booking_id == booking.id).order_by(Payment.id.desc())
+        )
+    ).scalars().all()
+    if target_status == BookingStatus.CONFIRMED:
+        refunded = [p for p in payments if p.status == PaymentStatus.REFUNDED]
+        if refunded:
+            for p in refunded:
+                p.status = PaymentStatus.PAID
+        else:
+            failed = next((p for p in payments if p.status == PaymentStatus.FAILED), None)
+            if failed:
+                failed.status = PaymentStatus.PENDING
+    elif target_status == BookingStatus.PENDING:
+        failed = next((p for p in payments if p.status == PaymentStatus.FAILED), None)
+        if failed:
+            failed.status = PaymentStatus.PENDING
+
+    db.add(BookingStatusLog(
+        booking_id=booking.id,
+        old_status=old_status,
+        new_status=target_status.value,
+        changed_by_user_id=admin_id,
+        comment=comment,
+    ))
+
+
 @app.patch("/api/admin/bookings/{booking_id}/status", response_model=BookingResponse, tags=["Admin"])
 async def update_booking_status(
     booking_id: int,
@@ -1740,41 +1815,24 @@ async def update_booking_status(
             )
         await _cancel_booking_with_reason(db, booking, admin.id, reason)
     elif old_status == BookingStatus.CANCELLED:
-        # Восстановление отмененной будущей записи с блокировкой строки зала от race condition
-        await db.execute(select(Room.id).where(Room.id == booking.room_id).with_for_update())
-        if await check_overbooking(db, booking.room_id, booking.start_time, booking.end_time):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Выбранное время уже занято другой бронью"
-            )
         expected_restore = await _determine_restore_status(db, booking)
         if new_status == BookingStatus.PENDING and expected_restore == BookingStatus.CONFIRMED:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Оплаченную/подтвержденную бронь нельзя вернуть в статус 'Ожидает' — восстановите в 'Подтверждена'"
             )
-        booking.status = new_status
-        booking.cancellation_reason = None
-        booking.cancelled_at = None
-        if booking.promo_code_id:
-            promo_res = await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id))
-            promo_obj = promo_res.scalar_one_or_none()
-            if promo_obj and promo_obj.current_uses < promo_obj.max_uses:
-                promo_obj.current_uses += 1
-        if new_status == BookingStatus.CONFIRMED:
-            pay_res = await db.execute(
-                select(Payment).where(Payment.booking_id == booking.id, Payment.status == PaymentStatus.REFUNDED)
-            )
-            for p in pay_res.scalars().all():
-                p.status = PaymentStatus.PAID
-        db.add(BookingStatusLog(
-            booking_id=booking.id,
-            old_status=old_status.value,
-            new_status=new_status.value,
-            changed_by_user_id=admin.id,
-            comment="Бронирование восстановлено администратором"
-        ))
+        await _restore_cancelled_booking(db, booking, new_status, admin.id, "Бронирование восстановлено администратором")
     else:
+        if old_status == BookingStatus.PENDING and new_status == BookingStatus.CONFIRMED and not booking.is_paid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Нельзя подтвердить неоплаченную бронь вручную — зафиксируйте оплату через confirm-payment",
+            )
+        if old_status == BookingStatus.CONFIRMED and new_status == BookingStatus.PENDING:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Подтверждённое бронирование нельзя перевести обратно в статус 'Ожидает оплаты'",
+            )
         booking.status = new_status
         db.add(BookingStatusLog(
             booking_id=booking.id,
@@ -1818,34 +1876,14 @@ async def restore_booking(
     if booking.end_time <= datetime.now():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя восстановить уже прошедшую запись")
 
-    await db.execute(select(Room.id).where(Room.id == booking.room_id).with_for_update())
-    if await check_overbooking(db, booking.room_id, booking.start_time, booking.end_time):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Выбранное время уже занято другой бронью")
-
     target_status = await _determine_restore_status(db, booking)
-    booking.status = target_status
-    booking.cancellation_reason = None
-    booking.cancelled_at = None
-    if booking.promo_code_id:
-        promo_res = await db.execute(select(PromoCode).where(PromoCode.id == booking.promo_code_id))
-        promo_obj = promo_res.scalar_one_or_none()
-        if promo_obj and promo_obj.current_uses < promo_obj.max_uses:
-            promo_obj.current_uses += 1
-
-    if target_status == BookingStatus.CONFIRMED:
-        pay_res = await db.execute(
-            select(Payment).where(Payment.booking_id == booking.id, Payment.status == PaymentStatus.REFUNDED)
-        )
-        for p in pay_res.scalars().all():
-            p.status = PaymentStatus.PAID
-
-    db.add(BookingStatusLog(
-        booking_id=booking.id,
-        old_status=BookingStatus.CANCELLED.value,
-        new_status=target_status.value,
-        changed_by_user_id=admin.id,
-        comment=f"Запись восстановлена администратором в статус {target_status.value}"
-    ))
+    await _restore_cancelled_booking(
+        db,
+        booking,
+        target_status,
+        admin.id,
+        f"Запись восстановлена администратором в статус {target_status.value}",
+    )
 
     await db.commit()
     await db.refresh(booking)
@@ -2047,6 +2085,31 @@ async def admin_create_room(
     return res.scalar_one()
 
 
+async def _ensure_no_future_active_bookings_for_room(
+    db: AsyncSession,
+    room_id: int,
+    action_label: str,
+) -> None:
+    await refresh_bookings_lifecycle(db)
+    active = (
+        await db.execute(
+            select(Booking)
+            .where(
+                Booking.room_id == room_id,
+                Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+                Booking.end_time > datetime.now(),
+            )
+            .order_by(Booking.start_time.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Нельзя {action_label} площадку: есть активная будущая бронь #{active.booking_number}",
+        )
+
+
 @app.patch("/api/admin/rooms/{room_id}", response_model=RoomResponse, tags=["Admin"])
 async def admin_update_room(
     room_id: int,
@@ -2063,6 +2126,9 @@ async def admin_update_room(
 
     updates = room_data.model_dump(exclude_unset=True)
     amenities_list = updates.pop("amenities", None)
+
+    if updates.get("is_active") is False and room.is_active:
+        await _ensure_no_future_active_bookings_for_room(db, room_id, "отключить")
 
     if "studio_id" in updates:
         await _ensure_studio_exists(db, updates["studio_id"])
@@ -2094,6 +2160,8 @@ async def admin_delete_room(
     room = res.scalar_one_or_none()
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Площадка не найдена")
+
+    await _ensure_no_future_active_bookings_for_room(db, room_id, "удалить или отключить")
 
     has_bookings = (
         await db.execute(select(Booking.id).where(Booking.room_id == room_id).limit(1))
@@ -2517,6 +2585,17 @@ async def preview_booking_refund(
             refund_percent=0,
             refund_amount=0,
             description="Отмена прошедших записей недоступна",
+        )
+    if current_user.role != UserRole.ADMIN and booking.start_time <= datetime.now():
+        return RefundPreviewResponse(
+            booking_id=booking.id,
+            status=booking.status,
+            can_cancel=False,
+            reason_if_blocked="Нельзя отменить уже начавшуюся запись",
+            is_paid=is_paid,
+            refund_percent=0,
+            refund_amount=0,
+            description="Отмена после начала аренды недоступна клиенту",
         )
 
     if not is_paid:
