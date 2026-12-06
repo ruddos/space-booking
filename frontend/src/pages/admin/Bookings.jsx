@@ -66,6 +66,19 @@ export default function Bookings() {
     }
   }
 
+  async function confirmPayment(booking) {
+    setBusyId(booking.id)
+    setError('')
+    try {
+      await api(`/admin/bookings/${booking.id}/confirm-payment`, { method: 'POST' })
+      reload()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   return (
     <div>
       <PageTitle title="Бронирования" text="Все брони площадок и их статусы" />
@@ -143,13 +156,14 @@ export default function Bookings() {
                 </td>
                 <td className="px-3 py-4">
                   <StatusBadge status={b.status} />
+                  <p className={`mt-1 text-sm ${b.is_paid ? 'text-success' : 'text-warning'}`}>{b.is_paid ? 'Оплачено' : 'Не оплачено'}</p>
                   {b.cancellation_reason && <p>{b.cancellation_reason}</p>}
                 </td>
                 <td className="px-5 py-4">
                   <div className="flex flex-col items-stretch gap-2">
-                    {b.status === 'pending' && new Date(b.end_time) > new Date() && (
-                      <ActionButton tone="primary" disabled={busyId === b.id} onClick={() => changeStatus(b, 'confirmed')}>
-                        Подтвердить
+                    {!b.is_paid && b.status !== 'cancelled' && (
+                      <ActionButton tone="primary" disabled={busyId === b.id} onClick={() => confirmPayment(b)}>
+                        Подтвердить оплату
                       </ActionButton>
                     )}
                     {b.status !== 'completed' && new Date(b.end_time) > new Date() && (b.status !== 'cancelled' ? (
