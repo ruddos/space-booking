@@ -7,7 +7,7 @@ import { PinIcon } from '../components/Icons.jsx'
 import PageLayout from '../components/PageLayout.jsx'
 import { api } from '../utils/api.js'
 import { useApiList } from '../utils/useApiList.js'
-import { minutes, clockTime } from '../utils/timeRange.js'
+import { minutes, clockTime, bookingDateTime } from '../utils/timeRange.js'
 import { useAuth } from '../utils/auth.jsx'
 import { formatPrice, isoDate } from '../utils/format.js'
 import { categorySingular } from '../utils/rooms.js'
@@ -101,7 +101,7 @@ export default function Booking() {
         body: {
           room_id: Number(roomId),
           start_time: `${date}T${start}:00`,
-          end_time: `${date}T${end}:00`,
+          end_time: bookingDateTime(date, end),
           service_ids: serviceIds,
           promo_code: promo || null,
         },
@@ -133,7 +133,7 @@ export default function Booking() {
         body: {
           room_id: Number(roomId),
           start_time: `${date}T${start}:00`,
-          end_time: `${date}T${end}:00`,
+          end_time: bookingDateTime(date, end),
           service_ids: serviceIds,
           promo_code: promo || null,
           contact_name: contact.name.trim(),

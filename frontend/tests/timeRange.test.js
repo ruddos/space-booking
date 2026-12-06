@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canSelectRange, clockTime, minutes, timeBoundaries } from '../src/utils/timeRange.js'
+import { bookingDateTime, canSelectRange, clockTime, minutes, timeBoundaries } from '../src/utils/timeRange.js'
 
 const slots = [17, 18, 19, 20, 21].map((hour) => ({ time: `${hour}:00`, is_available: true }))
 
@@ -33,4 +33,12 @@ test('нулевой, обратный и неполный интервалы н
   assert.equal(canSelectRange(slots, '20:00', '17:00'), false)
   assert.equal(canSelectRange(slots, '17:00', '17:30'), false)
   assert.deepEqual(timeBoundaries([]), [])
+})
+
+test('полночь передаётся следующей датой, включая границы месяца и года', () => {
+  assert.equal(bookingDateTime('2026-12-10', '24:00'), '2026-12-11T00:00:00')
+  assert.equal(bookingDateTime('2026-12-31', '24:00'), '2027-01-01T00:00:00')
+  assert.equal(bookingDateTime('2028-02-29', '24:00'), '2028-03-01T00:00:00')
+  assert.equal(bookingDateTime('2026-12-10', '23:00'), '2026-12-10T23:00:00')
+  assert.deepEqual(timeBoundaries([{time: '23:00', is_available: true}]), ['23:00', '24:00'])
 })
