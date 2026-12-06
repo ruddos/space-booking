@@ -1778,6 +1778,30 @@ async def restore_booking(
 
 # --- 9.1. Admin CRUD: Площадки (Rooms) ---
 
+async def _ensure_studio_exists(db: AsyncSession, studio_id: Optional[int]) -> None:
+    if studio_id is None:
+        return
+    exists = (await db.execute(select(Studio.id).where(Studio.id == studio_id))).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Студия с ID {studio_id} не найдена"
+        )
+
+
+@app.get("/api/admin/studios", tags=["Admin"])
+async def admin_list_studios(
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(Studio).order_by(Studio.id.asc()))
+    studios = res.scalars().all()
+    return [
+        {"id": s.id, "name": s.name, "city": s.city, "address": s.address, "metro": s.metro}
+        for s in studios
+    ]
+
+
 @app.get("/api/admin/rooms", response_model=List[RoomResponse], tags=["Admin"])
 async def admin_list_rooms(
     category: Optional[str] = Query(None, description="Фильтр по категории"),
@@ -1818,6 +1842,7 @@ async def admin_create_room(
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
+    await _ensure_studio_exists(db, room_data.studio_id)
     new_room = Room(
         name=room_data.name,
         studio_id=room_data.studio_id,
@@ -1871,6 +1896,9 @@ async def admin_update_room(
 
     updates = room_data.model_dump(exclude_unset=True)
     amenities_list = updates.pop("amenities", None)
+
+    if "studio_id" in updates:
+        await _ensure_studio_exists(db, updates["studio_id"])
 
     for field, value in updates.items():
         setattr(room, field, value)

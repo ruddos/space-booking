@@ -5,6 +5,10 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from models import UserRole, BookingStatus, ServiceCategory
 
 
+def _strip_text(v: Optional[str]) -> Optional[str]:
+    return v.strip() if isinstance(v, str) else v
+
+
 def _validate_optional_phone(v: Optional[str]) -> Optional[str]:
     if v is None:
         return None
@@ -43,6 +47,11 @@ class ReviewCreate(BaseModel):
     booking_id: int
     rating: int = Field(..., ge=1, le=5, description="Оценка от 1 до 5")
     text: str = Field(..., min_length=10, max_length=2000, description="Текст отзыва от 10 до 2000 символов")
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def strip_text(cls, v: Optional[str]) -> Optional[str]:
+        return _strip_text(v)
 
 class ReviewResponse(BaseModel):
     id: int
@@ -133,6 +142,12 @@ class BookingCreate(BaseModel):
     comment: Optional[str] = Field(None, max_length=1000)
     contact_name: Optional[str] = Field(None, min_length=2, max_length=100)
     contact_phone: Optional[str] = Field(None, max_length=20)
+
+    @field_validator("contact_name", "comment", mode="before")
+    @classmethod
+    def strip_text_fields(cls, v: Optional[str]) -> Optional[str]:
+        cleaned = _strip_text(v)
+        return None if cleaned == "" else cleaned
 
     @field_validator("contact_phone")
     @classmethod
@@ -324,6 +339,11 @@ class ContactMessageCreate(BaseModel):
     topic: str = Field("Вопрос по бронированию", min_length=2, max_length=100)
     message: str = Field(..., min_length=5, max_length=2000)
 
+    @field_validator("name", "topic", "message", mode="before")
+    @classmethod
+    def strip_contact_fields(cls, v: Optional[str]) -> Optional[str]:
+        return _strip_text(v)
+
 class NewsletterSubscribe(BaseModel):
     email: EmailStr
 
@@ -332,6 +352,11 @@ class UserBase(BaseModel):
     email: EmailStr
     full_name: str = Field(..., min_length=2, max_length=100)
     phone: Optional[str] = Field(None, max_length=20)
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_full_name(cls, v: Optional[str]) -> Optional[str]:
+        return _strip_text(v)
 
     @field_validator("phone")
     @classmethod
@@ -363,6 +388,11 @@ class UserProfileUpdate(BaseModel):
     password: Optional[str] = Field(None, min_length=6, max_length=128)
     current_password: Optional[str] = None
 
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_full_name(cls, v: Optional[str]) -> Optional[str]:
+        return _strip_text(v)
+
     @field_validator("phone")
     @classmethod
     def check_phone(cls, v: Optional[str]) -> Optional[str]:
@@ -378,6 +408,11 @@ class AdminUserUpdate(BaseModel):
     phone: Optional[str] = Field(None, max_length=20)
     role: Optional[UserRole] = None
     password: Optional[str] = Field(None, min_length=6, max_length=128)
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_full_name(cls, v: Optional[str]) -> Optional[str]:
+        return _strip_text(v)
 
     @field_validator("phone")
     @classmethod

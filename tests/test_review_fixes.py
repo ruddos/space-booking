@@ -953,3 +953,78 @@ async def test_additional_scenarios_refund_logs_schedules_contacts_and_reviews()
                 if r:
                     await session.delete(r)
                 await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_user_cascade_delete_studio_check_and_whitespace_rejection():
+    await init_db()
+    async with async_session_maker() as session:
+        admin_res = await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))
+        admin = admin_res.scalar_one()
+        room_res = await session.execute(select(Room).where(Room.is_active == True).limit(1))
+        room = room_res.scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    ts = int(datetime.now().timestamp() * 1000)
+    future_day = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
+    uid = None
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Регистрируем пользователя, создаем ему бронь и удаляем аккаунт (не должно падать с 500!)
+            r_reg = await client.post(
+                "/api/auth/register",
+                json={"email": f"delbook_{ts}@space.ru", "full_name": "Клиент С Бронью", "password": "password123"},
+            )
+            assert r_reg.status_code == 201
+            uid = r_reg.json()["user"]["id"]
+            u_headers = {"Authorization": f"Bearer {r_reg.json()['access_token']}"}
+
+            r_book = await client.post(
+                "/api/bookings",
+                headers=u_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T10:00:00",
+                    "end_time": f"{future_day}T12:00:00",
+                },
+            )
+            assert r_book.status_code == 201
+
+            r_del_me = await client.delete("/api/auth/me", headers=u_headers)
+            assert r_del_me.status_code == 200
+            uid = None
+
+            # 2. Несуществующий studio_id при создании/обновлении зала -> 404 (не 500)
+            r_bad_studio = await client.post(
+                "/api/admin/rooms",
+                headers=admin_headers,
+                json={"name": f"BadStudio-{ts}", "price_per_hour": 2000, "capacity": 5, "studio_id": 999999},
+            )
+            assert r_bad_studio.status_code == 404
+
+            r_studios = await client.get("/api/admin/studios", headers=admin_headers)
+            assert r_studios.status_code == 200
+            assert len(r_studios.json()) >= 1
+
+            # 3. Строка из одних пробелов отклоняется (422)
+            r_ws_contact = await client.post(
+                "/api/contact",
+                json={"name": "     ", "email": "x@space.ru", "topic": "     ", "message": "          "},
+            )
+            assert r_ws_contact.status_code == 422
+
+            r_ws_reg = await client.post(
+                "/api/auth/register",
+                json={"email": f"ws_{ts}@space.ru", "full_name": "    ", "password": "password123"},
+            )
+            assert r_ws_reg.status_code == 422
+    finally:
+        if uid:
+            async with async_session_maker() as session:
+                u = await session.get(User, uid)
+                if u:
+                    await session.delete(u)
+                await session.commit()
