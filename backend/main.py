@@ -65,6 +65,7 @@ from routers.auth import (
 )
 from routers.rooms import router as rooms_router
 from routers.reviews import router as reviews_router, delete_review_and_recalc as _delete_review_and_recalc
+from routers.content import router as content_router
 
 # Стоимость дополнительных услуг из макета Figma (Экран 04 Бронирование)
 ADDITIONAL_SERVICES_PRICING = {
@@ -876,101 +877,8 @@ async def get_booking_receipt(
         }
     }
 
-# --- 6. Блог SPACE (Экран 08) ---
-
-@app.get("/api/blog/posts", response_model=List[BlogPostResponse], tags=["Blog"])
-async def get_blog_posts(
-    category: Optional[str] = Query(None, description="Категория: Гайды, Свет, Мероприятия, Владельцам"),
-    search: Optional[str] = Query(None, description="Поиск по заголовку или описанию"),
-    db: AsyncSession = Depends(get_db)
-):
-    query = select(BlogPost).order_by(BlogPost.is_featured.desc(), BlogPost.created_at.desc())
-    if category and category != "Все":
-        query = query.where(BlogPost.category.ilike(f"%{category}%"))
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        query = query.where(or_(BlogPost.title.ilike(term), BlogPost.description.ilike(term)))
-    res = await db.execute(query)
-    return res.scalars().all()
-
-# --- 7. Контакты и подписка (Экран 08 & 09) ---
-
-@app.post("/api/contact", status_code=status.HTTP_201_CREATED, tags=["Feedback"])
-async def submit_contact_form(
-    contact_data: ContactMessageCreate,
-    db: AsyncSession = Depends(get_db)
-):
-    new_msg = ContactMessage(
-        name=contact_data.name,
-        email=contact_data.email,
-        topic=contact_data.topic,
-        message=contact_data.message
-    )
-    db.add(new_msg)
-    await db.commit()
-    return {"status": "sent", "message": "Спасибо за ваше сообщение! Мы ответим в ближайшее время."}
-
-@app.post("/api/newsletter/subscribe", status_code=status.HTTP_200_OK, tags=["Feedback"])
-async def subscribe_newsletter(
-    data: NewsletterSubscribe
-):
-    return {"status": "subscribed", "message": f"Email {data.email} успешно подписан на рассылку новых площадок!"}
-
-# --- 8. Уведомления пользователей (Notifications) ---
-
-@app.get("/api/notifications", response_model=List[NotificationResponse], tags=["Notifications"])
-async def get_my_notifications(
-    is_read: Optional[bool] = Query(None, description="Фильтр по прочитанности"),
-    notif_type: Optional[str] = Query(None, alias="type", description="Тип уведомления"),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Получение списка персональных уведомлений пользователя"""
-    query = select(Notification).where(Notification.user_id == current_user.id)
-    if is_read is not None:
-        query = query.where(Notification.is_read == is_read)
-    if notif_type and notif_type.strip():
-        query = query.where(Notification.type == notif_type.strip())
-    query = query.order_by(Notification.created_at.desc())
-    res = await db.execute(query)
-    return res.scalars().all()
-
-@app.patch("/api/notifications/{notification_id}/read", tags=["Notifications"])
-async def mark_notification_read(
-    notification_id: int,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Пометить уведомление как прочитанное"""
-    query = select(Notification).where(
-        Notification.id == notification_id,
-        Notification.user_id == current_user.id
-    )
-    res = await db.execute(query)
-    notif = res.scalar_one_or_none()
-    if not notif:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Уведомление не найдено")
-
-    notif.is_read = True
-    await db.commit()
-    return {"success": True, "notification_id": notification_id}
-
-@app.post("/api/notifications/read-all", tags=["Notifications"])
-async def mark_all_notifications_read(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Пометить все уведомления как прочитанные"""
-    query = select(Notification).where(
-        Notification.user_id == current_user.id,
-        Notification.is_read == False
-    )
-    res = await db.execute(query)
-    notifs = res.scalars().all()
-    for n in notifs:
-        n.is_read = True
-    await db.commit()
-    return {"success": True, "count": len(notifs)}
+# --- 6. Блог, контакты, подписка и уведомления ---
+app.include_router(content_router)
 
 # --- 9. Административная панель (Admin) ---
 
