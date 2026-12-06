@@ -13,13 +13,6 @@ import { isoDate } from '../utils/format.js'
 
 const emptyFilters = () => ({ category: '', time: '', date: isoDate() })
 
-// границы для фильтра "Время" (часы начала слота)
-const TIME_RANGES = {
-  morning: [0, 12],
-  day: [12, 17],
-  evening: [17, 24],
-}
-
 export default function Home() {
 
   const [allRooms, setAllRooms] = useState([])
@@ -40,34 +33,20 @@ export default function Home() {
 
   // параметры запроса: категория + быстрые фильтры-чипсы
   const params = useMemo(() => {
-    const p = { category: applied.category, date: applied.date }
+    const p = { category: applied.category, date: applied.date, time_of_day: applied.time }
     QUICK_FILTERS.filter((f) => quick.includes(f.key)).forEach((f) => {
       if (f.params) Object.assign(p, f.params)
     })
     p.features = quick.filter(key => ['cyclorama','daylight','makeup'].includes(key)).join(',')
     return p
-  }, [applied.category, applied.date, quick])
+  }, [applied.category, applied.date, applied.time, quick])
 
   useEffect(() => {
     let ignore = false
     setLoading(true)
     setError('')
     api('/rooms', { params })
-      .then(async (data) => {
-        // Каталог отдаёт только четыре первых окна. Для фильтра по времени
-        // берём полный день, иначе вечер скрывается за утренними слотами.
-        if (applied.time) {
-          const [from, to] = TIME_RANGES[applied.time]
-          data = await Promise.all(data.map(async room => {
-            const day = await api(`/rooms/${room.id}/available-slots`, {params: {date: applied.date}})
-            const times = day.slots.filter(slot => {
-              const hour = Number(slot.time.slice(0, 2))
-              return slot.is_available && hour >= from && hour < to
-            }).map(slot => slot.time)
-            return {...room, today_available_slots: times}
-          }))
-          data = data.filter(room => room.today_available_slots.length > 0)
-        }
+      .then((data) => {
         if (!ignore) setRooms(data)
       })
       .catch((e) => {
@@ -79,7 +58,7 @@ export default function Home() {
     return () => {
       ignore = true
     }
-  }, [params, applied.time, applied.date])
+  }, [params])
 
   const visibleRooms = filtered ? rooms : rooms.slice(0, 4)
 
