@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useLocation, Link } from 'react-router-dom'
 import { Fragment } from 'react'
+import PaymentButton from '../../components/payments/PaymentButton.jsx'
+import { paymentLabel } from '../../utils/payments.js'
 import ReviewForm from '../../components/account/ReviewForm.jsx'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { api } from '../../utils/api.js'
@@ -25,6 +27,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
   const future = new Date(b.end_time) > new Date()
   const status = CLIENT_STATUS[b.status]
   const room = b.room
+  const paymentText = paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status)
 
   return (
     <article className="flex flex-col gap-5 rounded-[22px] border border-line bg-white p-5 sm:flex-row sm:items-center">
@@ -38,6 +41,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
           </h3>
           <span className={`rounded-[14px] px-2.5 py-1 text-[13px] font-bold ${status.cls}`}>{status.label}</span>
         </div>
+        <p className={`mt-2 text-sm font-bold ${b.is_paid ? 'text-success' : 'text-warning'}`}>{paymentText}</p>
         <p className="mt-2 text-[16px] font-bold">{formatSlot(b.start_time, b.end_time)}</p>
         <p className="mt-1 text-[14px] text-muted">
           {room.address?.replace('Ростов-на-Дону, ', '')} · {formatPrice(b.total_price)} · № {b.booking_number}
@@ -49,10 +53,8 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
           <button type="button" onClick={() => onReview(b.id)} className={dark}>Оставить отзыв</button>
         )}
         {b.has_review && <span className="self-center text-[14px] font-bold text-success">Отзыв опубликован</span>}
-        {tab === 'upcoming' && future && b.status === 'pending' && (
-          <button type="button" disabled={busy} onClick={() => onPay(b)} className={dark}>
-            Оплатить
-          </button>
+        {tab === 'upcoming' && future && !b.is_paid && ['pending', 'confirmed'].includes(b.status) && (
+          <PaymentButton bookingId={b.id} allowOffline onPaid={onPay} />
         )}
         {tab === 'upcoming' && b.status === 'confirmed' && (
           <a href={routeUrl(room.address)} target="_blank" rel="noreferrer" className={dark}>
@@ -114,21 +116,6 @@ export default function MyBookings() {
     }
   }
 
-  async function pay(b) {
-    setBusyId(b.id)
-    setError('')
-    try {
-      await api(`/bookings/${b.id}/pay`, { method: 'POST', params: { payment_method: 'card' } })
-      reload()
-    } catch (e) {
-      setError(e.message)
-    } finally {
-      setBusyId(null)
-    }
-  }
-
-
-
   return (
     <div>
       <PageTitle title="Мои бронирования">
@@ -166,7 +153,7 @@ export default function MyBookings() {
         {loading && <div className="h-[170px] animate-pulse rounded-[22px] border border-line bg-white" />}
         {list.map((b) => (
           <Fragment key={b.id}>
-            <BookingItem b={b} tab={tab} busy={busyId === b.id} onCancel={cancel} onPay={pay} onReview={setReviewId} />
+            <BookingItem b={b} tab={tab} busy={busyId === b.id} onCancel={cancel} onPay={reload} onReview={setReviewId} />
             {reviewId === b.id && <ReviewForm booking={b} onClose={() => setReviewId(null)} onSaved={() => {
               reload()
               setReviewId(null)

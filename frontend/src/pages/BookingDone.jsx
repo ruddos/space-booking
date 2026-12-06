@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import StatusBadge from '../components/admin/StatusBadge.jsx'
+import PaymentButton from '../components/payments/PaymentButton.jsx'
+import { paymentLabel } from '../utils/payments.js'
 import { CalendarIcon, CheckCircleIcon, DownloadIcon, RouteIcon } from '../components/Icons.jsx'
 import PageLayout from '../components/PageLayout.jsx'
 import { api } from '../utils/api.js'
@@ -20,7 +21,7 @@ const btn =
 export default function BookingDone() {
   const { id } = useParams()
   const [booking, setBooking] = useState(null)
-  const [paid, setPaid] = useState(false)
+  const [revision, setRevision] = useState(0)
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -31,10 +32,7 @@ export default function BookingDone() {
         setBooking(b)
       })
       .catch((e) => setError(e.message))
-    api(`/bookings/${id}/receipt`)
-      .then((r) => setPaid(r.payment.is_paid))
-      .catch(() => setPaid(false))
-  }, [id])
+  }, [id, revision])
 
   if (error) {
     return (
@@ -76,11 +74,9 @@ export default function BookingDone() {
                   {room.address} · {room.metro}
                 </p>
               </div>
-              {paid ? (
-                <span className="rounded-full bg-success-light px-3 py-2 text-[14px] font-bold text-success">Оплачено</span>
-              ) : (
-                <StatusBadge status={booking.status} />
-              )}
+              <span className={`rounded-full px-3 py-2 text-[14px] font-bold ${booking.is_paid ? 'bg-success-light text-success' : 'bg-warning-light text-warning'}`}>
+                {paymentLabel(booking.is_paid, booking.payment?.payment_method, booking.payment?.status)}
+              </span>
             </div>
 
             <dl className="grid grid-cols-3 gap-4 px-6 pt-6">
@@ -97,6 +93,9 @@ export default function BookingDone() {
             </dl>
 
             <div className="flex flex-wrap gap-2.5 p-6">
+              {!booking.is_paid && ['pending', 'confirmed'].includes(booking.status) && new Date(booking.end_time) > new Date() && (
+                <PaymentButton bookingId={booking.id} onPaid={() => setRevision(n => n + 1)} />
+              )}
               <button type="button" onClick={() => downloadIcs(booking)} className={btn}>
                 <CalendarIcon size={18} />В календарь
               </button>

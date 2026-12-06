@@ -5,17 +5,21 @@ import { api } from '../../utils/api.js'
 import { CLIENT_STATUS } from '../../utils/bookings.js'
 import { formatPrice } from '../../utils/format.js'
 
-const METHOD = { card: 'Банковская карта', sbp: 'СБП', invoice: 'Счёт', cash: 'Наличные' }
+import { PAYMENT_METHODS, paymentLabel } from '../../utils/payments.js'
+import PaymentButton from '../../components/payments/PaymentButton.jsx'
 
 // электронный чек: открывается отдельной страницей, сохраняется в pdf через печать
 export default function Receipt() {
   const { id } = useParams()
+  const [booking, setBooking] = useState(null)
+  const [revision, setRevision] = useState(0)
   const [r, setR] = useState(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
+    api('/bookings/my').then(list => setBooking(list.find(b => b.id === Number(id)))).catch(() => setBooking(null))
     api(`/bookings/${id}/receipt`).then(setR).catch((e) => setError(e.message))
-  }, [id])
+  }, [id, revision])
 
   if (error) return <p className="p-10 text-center font-semibold text-danger">{error}</p>
   if (!r) return <p className="p-10 text-center text-muted">Загружаем чек…</p>
@@ -106,16 +110,23 @@ export default function Receipt() {
 
         <div className="mt-6 rounded-2xl bg-bg p-4 text-[14px]">
           {r.cancellation_reason && <p>Причина отмены: {r.cancellation_reason}</p>}
-          {r.payment.is_refunded ? <p className="font-bold">Оформлен возврат</p> : r.payment.is_paid ? (
+          {(r.payment.is_refunded || r.payment.payment_status === 'refunded') ? <p className="font-bold">Оформлен возврат</p> : r.payment.is_paid ? (
             <>
-              <div className="font-bold text-success">Оплачено · {METHOD[r.payment.payment_method] || r.payment.payment_method}</div>
+              <div className="font-bold text-success">Оплачено · {PAYMENT_METHODS[r.payment.payment_method] || r.payment.payment_method}</div>
               <div className="mt-1 text-muted">
                 Платёж {r.payment.payment_number} · транзакция {r.payment.transaction_id}
                 {paidAt && <> · {paidAt}</>}
               </div>
             </>
           ) : (
-            <div className="font-bold text-warning">Не оплачено</div>
+            <div className="space-y-3">
+              <div className="font-bold text-warning">{paymentLabel(false, r.payment.payment_method, r.payment.payment_status)}</div>
+              {r.payment.payment_method && <p>Способ оплаты: {PAYMENT_METHODS[r.payment.payment_method] || r.payment.payment_method}</p>}
+              {r.payment.payment_number && <p>Платёж {r.payment.payment_number}</p>}
+              {booking && ['pending', 'confirmed'].includes(r.status) && new Date(booking.end_time) > new Date() && (
+                <div className="print:hidden"><PaymentButton bookingId={id} onPaid={() => setRevision(n => n + 1)} /></div>
+              )}
+            </div>
           )}
         </div>
       </article>

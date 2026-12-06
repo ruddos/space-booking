@@ -3,12 +3,7 @@ import { api } from '../../utils/api.js'
 import { formatLongDate, formatPrice } from '../../utils/format.js'
 import { hoursLabel } from './TimePicker.jsx'
 
-const METHODS = [
-  ['card', 'Банковская карта'],
-  ['sbp', 'СБП'],
-  ['invoice', 'Счёт'],
-  ['cash', 'Наличные'],
-]
+import { PAYMENT_METHODS } from '../../utils/payments.js'
 
 function Row({ label, value, accent }) {
   return (
@@ -137,7 +132,7 @@ export default function Summary({
 
       <div className="mt-4 text-[13px] font-bold text-muted">Способ оплаты</div>
       <div className="mt-2.5 space-y-2">
-        {METHODS.map(([key, label]) => (
+        {Object.entries(PAYMENT_METHODS).map(([key, label]) => (
           <label
             key={key}
             className={`flex h-[47px] cursor-pointer items-center gap-3 rounded-xl border px-5 text-[15px] font-semibold ${
