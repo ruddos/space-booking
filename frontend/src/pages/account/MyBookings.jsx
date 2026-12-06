@@ -6,7 +6,7 @@ import { paymentLabel } from '../../utils/payments.js'
 import ReviewForm from '../../components/account/ReviewForm.jsx'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { api } from '../../utils/api.js'
-import { CLIENT_STATUS } from '../../utils/bookings.js'
+import { CLIENT_STATUS, canCancelBooking, canReviewBooking } from '../../utils/bookings.js'
 import { formatPrice, formatSlot } from '../../utils/format.js'
 import { categorySingular, routeUrl } from '../../utils/rooms.js'
 import { useApiList } from '../../utils/useApiList.js'
@@ -49,7 +49,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
         {b.cancellation_reason && <p className="text-sm text-muted">Причина отмены: {b.cancellation_reason}</p>}
       </div>
       <div className="flex flex-wrap gap-2">
-        {tab === 'past' && ['confirmed','completed'].includes(b.status) && !b.has_review && (
+        {tab === 'past' && canReviewBooking(b) && (
           <button type="button" onClick={() => onReview(b.id)} className={dark}>Оставить отзыв</button>
         )}
         {b.has_review && <span className="self-center text-[14px] font-bold text-success">Отзыв опубликован</span>}
@@ -64,7 +64,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
         <Link to={`/account/receipt/${b.id}`} className={light}>
           Чек
         </Link>
-        {tab === 'upcoming' && future && ['pending','confirmed'].includes(b.status) && (
+        {tab === 'upcoming' && canCancelBooking(b) && (
           <button type="button" disabled={busy} onClick={() => onCancel(b)} className={danger}>
             Отменить
           </button>
