@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import StatusBadge from '../../components/admin/StatusBadge.jsx'
 import { RefreshIcon } from '../../components/Icons.jsx'
+import { minutes } from '../../utils/timeRange.js'
 import { api } from '../../utils/api.js'
 import { formatPrice, formatSlot } from '../../utils/format.js'
 
@@ -34,19 +35,19 @@ export default function Dashboard() {
     setLoading(true)
     setError('')
     try {
-      const [list, rooms, totals] = await Promise.all([api('/admin/bookings', { params: { date_from: today() } }), api('/rooms'), api('/admin/stats')])
+      const [list, rooms, totals] = await Promise.all([api('/admin/bookings', { params: { date_from: today() } }), api('/admin/rooms'), api('/admin/stats')])
       setStats(totals)
       setBookings(list)
-      // загрузка залов на сегодня — по слотам, которые считает бэкенд
-      const slots = await Promise.all(rooms.map((r) => api(`/rooms/${r.id}/available-slots`, { params: { date: today() } })))
-      // слоты нужны только для часов работы: прошедшие часы бэк тоже помечает занятыми,
-      // поэтому занятость считаем по самим броням
+      const schedules = await Promise.all(rooms.map(r => api(`/admin/rooms/${r.id}/schedules`)))
+      const dayOfWeek = (new Date(`${today()}T00:00:00`).getDay() + 6) % 7
       setLoad(
         rooms.map((room, i) => {
           const busy = list
             .filter((b) => b.room_id === room.id && b.status !== 'cancelled' && b.start_time.slice(0, 10) === today())
             .reduce((h, b) => h + (new Date(b.end_time) - new Date(b.start_time)) / 3600000, 0)
-          return { room, busy, total: slots[i].slots.length, hours: `${slots[i].open_time}–${slots[i].close_time}` }
+          const schedule = schedules[i].find(s => s.day_of_week === dayOfWeek)
+          const total = schedule ? ((minutes(schedule.close_time) || 1440) - minutes(schedule.open_time)) / 60 : 0
+          return { room, busy, total, hours: schedule ? `${schedule.open_time.slice(0, 5)}–${schedule.close_time.slice(0, 5)}` : '' }
         }),
       )
     } catch (e) {
