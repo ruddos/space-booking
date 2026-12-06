@@ -40,7 +40,7 @@ export const entities = {
       field('address', 'Адрес'),
       photo,
       field('amenities', 'Удобства через запятую'),
-      number('studio_id', 'Номер студии', { min: 1 }),
+      number('studio_id', 'Студия', { min: 1, lookup: '/admin/studios' }),
       active,
     ],
   },

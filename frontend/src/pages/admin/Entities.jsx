@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { entities, fieldValue, formBody } from '../../components/admin/entityFields.js'
@@ -13,6 +13,22 @@ const button = 'rounded-xl border border-line px-4 py-2 font-semibold hover:bg-b
 
 function Editor({ config, row, self, onSave, onClose, busy }) {
   const [data, setData] = useState(() => Object.fromEntries(config.fields.map((f) => [f.key, fieldValue(row, f)])))
+  const lookup = config.fields.find(f => f.lookup)?.lookup
+  const [studios, setStudios] = useState([])
+  const [studioError, setStudioError] = useState('')
+  const [studiosLoading, setStudiosLoading] = useState(Boolean(lookup))
+  const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    if (!lookup) return
+    let current = true
+    setStudiosLoading(true)
+    setStudioError('')
+    api(lookup)
+      .then(items => current && setStudios(items))
+      .catch(e => current && setStudioError(e.message))
+      .finally(() => current && setStudiosLoading(false))
+    return () => { current = false }
+  }, [lookup, revision])
   return (
     <form
       className="my-4 rounded-2xl border border-line bg-white p-5"
@@ -34,7 +50,15 @@ function Editor({ config, row, self, onSave, onClose, busy }) {
           return (
             <label key={f.key} className="grid gap-1 text-sm font-semibold">
               {f.label}
-              {f.options ? (
+              {f.lookup ? (
+                <select {...props} disabled={busy || studiosLoading || !!studioError}>
+                  <option value="">Без студии</option>
+                  {data[f.key] && !studios.some(studio => studio.id === Number(data[f.key])) && (
+                    <option value={data[f.key]}>Студия № {data[f.key]}</option>
+                  )}
+                  {studios.map(studio => <option key={studio.id} value={studio.id}>{studio.name}</option>)}
+                </select>
+              ) : f.options ? (
                 <select {...props} disabled={self && f.key === 'role'}>
                   {Object.entries(f.options).map(([v, l]) => (
                     <option key={v} value={v}>
@@ -61,8 +85,10 @@ function Editor({ config, row, self, onSave, onClose, busy }) {
           )
         })}
       </div>
+      {studiosLoading && <p role="status" className="mt-3 text-sm">Загрузка студий…</p>}
+      {studioError && <p role="alert" className="mt-3 text-danger">{studioError} <button type="button" className="underline" onClick={() => setRevision(n => n + 1)}>Повторить загрузку студий</button></p>}
       <div className="mt-4 flex gap-2">
-        <button disabled={busy} className={button}>
+        <button disabled={busy || studiosLoading || !!studioError} className={button}>
           Сохранить
         </button>
         <button type="button" disabled={busy} className={button} onClick={onClose}>
