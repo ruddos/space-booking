@@ -50,43 +50,56 @@ export default function Catalog() {
   const [filters, setFilters] = useState(() => fromParams(params))
   const [sort, setSort] = useState('rec')
   const [view, setView] = useState('list')
-  const [shown, setShown] = useState(PAGE)
   const [showFilters, setShowFilters] = useState(false)
 
-  const [rooms, setRooms] = useState([])
+  const [page, setPage] = useState({ key: '', items: [], hasMore: false })
+  const [requested, setRequested] = useState({ key: '', offset: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [revision, setRevision] = useState(0)
   const { favorites, toggleFavorite } = useFavorites()
 
   const priceFrom = useDebounced(filters.priceFrom)
   const priceTo = useDebounced(filters.priceTo)
 
   const search = useDebounced(filters.metro.trim())
+  const query = JSON.stringify({
+    capacity: filters.capacity, min_area: filters.min_area, max_area: filters.max_area,
+    category, search, sort, features: filters.features.join(','), area_range: filters.areas.join(','),
+    date,
+    min_price: priceFrom > PRICE_MIN ? priceFrom : undefined,
+    max_price: priceTo < PRICE_MAX ? priceTo : undefined,
+    only_available_today: filters.freeToday || undefined,
+  })
+  if (requested.key !== query) setRequested({ key: query, offset: 0 })
+  const offset = requested.key === query ? requested.offset : 0
+  const rooms = page.key === query ? page.items : []
+  const hasMore = page.key === query && page.hasMore
+
   useEffect(() => {
     let ignore = false
     setLoading(true)
     setError('')
-    api('/rooms', {
-      params: {
-        capacity: filters.capacity, min_area: filters.min_area, max_area: filters.max_area,
-        category, search, sort, features: filters.features.join(','), area_range: filters.areas.join(','),
-        date,
-        min_price: priceFrom > PRICE_MIN ? priceFrom : undefined,
-        max_price: priceTo < PRICE_MAX ? priceTo : undefined,
-        only_available_today: filters.freeToday || undefined,
-      },
-    })
-      .then((data) => !ignore && setRooms(data))
-      .catch((e) => !ignore && setError(e.message))
+    // Дополнительная запись показывает, есть ли следующая страница без total в API.
+    api('/rooms', { params: { ...JSON.parse(query), limit: PAGE + 1, offset } })
+      .then(data => {
+        if (ignore) return
+        setPage(previous => ({
+          key: query,
+          items: [...(offset && previous.key === query ? previous.items.slice(0, offset) : []), ...data.slice(0, PAGE)],
+          hasMore: data.length > PAGE,
+        }))
+      })
+      .catch(e => !ignore && setError(e.message))
       .finally(() => !ignore && setLoading(false))
-    return () => {
-      ignore = true
-    }
-  }, [category, date, priceFrom, priceTo, filters.freeToday, filters.areas, filters.features, filters.capacity, filters.min_area, filters.max_area, search, sort])
+    return () => { ignore = true }
+  }, [query, offset, revision])
 
   const result = rooms
 
-  useEffect(() => setShown(PAGE), [category, filters, sort])
+  function loadMore() {
+    setRequested({ key: query, offset: rooms.length })
+  }
 
   function changeCategory(value) {
     const next = new URLSearchParams(params)
@@ -138,7 +151,7 @@ export default function Catalog() {
           <div>
             <h1 className="h2">Площадки в Ростове-на-Дону</h1>
             <p className="mt-1.5 text-[16px] text-muted">
-              Найдено {result.length} {plural(result.length, ['площадка', 'площадки', 'площадок'])} · {today}
+              {hasMore ? 'Показано' : 'Найдено'} {result.length} {plural(result.length, ['площадка', 'площадки', 'площадок'])} · {today}
             </p>
           </div>
 
@@ -244,7 +257,9 @@ export default function Catalog() {
               </div>
             )}
 
-            {error && <p className="rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">{error}</p>}
+            {error && <div role="alert" className="rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">
+              {error} <button type="button" disabled={loading} onClick={() => setRevision(n => n + 1)} className="ml-2 underline">Повторить</button>
+            </div>}
 
             {loading && !rooms.length ? (
               <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
@@ -257,7 +272,7 @@ export default function Catalog() {
             ) : (
               <>
                 <div className={`grid gap-5 transition-opacity sm:grid-cols-2 xl:grid-cols-3 ${loading ? 'opacity-60' : ''}`}>
-                  {result.slice(0, shown).map((room) => (
+                  {result.map((room) => (
                     <RoomCard
                       key={room.id}
                       room={room}
@@ -269,18 +284,17 @@ export default function Catalog() {
                   ))}
                 </div>
 
-                {result.length > shown && (
-                  <div className="mt-8 flex justify-center">
-                    <button
-                      type="button"
-                      onClick={() => setShown((n) => n + PAGE)}
-                      className="h-[46px] rounded-xl border border-line bg-white px-5 text-[16px] font-bold hover:bg-bg"
-                    >
-                      Показать ещё
-                    </button>
-                  </div>
-                )}
+
               </>
+            )}
+
+            {hasMore && (
+              <div className="mt-8 flex justify-center">
+                <button type="button" disabled={loading} onClick={loadMore}
+                  className="h-[46px] rounded-xl border border-line bg-white px-5 text-[16px] font-bold hover:bg-bg disabled:opacity-50">
+                  {loading ? 'Загрузка…' : 'Показать ещё'}
+                </button>
+              </div>
             )}
 
             {!loading && !error && result.length === 0 && (
