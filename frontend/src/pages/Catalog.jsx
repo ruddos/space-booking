@@ -71,7 +71,9 @@ export default function Catalog() {
     max_price: priceTo < PRICE_MAX ? priceTo : undefined,
     only_available_today: filters.freeToday || undefined,
   })
-  if (requested.key !== query) setRequested({ key: query, offset: 0 })
+  useEffect(() => {
+    setRequested({ key: query, offset: 0 })
+  }, [query])
   const offset = requested.key === query ? requested.offset : 0
   const rooms = page.key === query ? page.items : []
   const hasMore = page.key === query && page.hasMore
