@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import PaymentButton from '../components/payments/PaymentButton.jsx'
-import { paymentLabel } from '../utils/payments.js'
+import { paymentLabel, paymentTextClass } from '../utils/payments.js'
 import { CalendarIcon, CheckCircleIcon, DownloadIcon, RouteIcon } from '../components/Icons.jsx'
 import PageLayout from '../components/PageLayout.jsx'
 import { api } from '../utils/api.js'
@@ -74,8 +74,8 @@ export default function BookingDone() {
                   {room.address} · {room.metro}
                 </p>
               </div>
-              <span className={`rounded-full px-3 py-2 text-[14px] font-bold ${booking.is_paid ? 'bg-success-light text-success' : 'bg-warning-light text-warning'}`}>
-                {paymentLabel(booking.is_paid, booking.payment?.payment_method, booking.payment?.status)}
+              <span className={`rounded-full px-3 py-2 text-[14px] font-bold bg-bg ${paymentTextClass(booking.is_paid, booking.payment?.status, booking.status)}`}>
+                {paymentLabel(booking.is_paid, booking.payment?.payment_method, booking.payment?.status, booking.status)}
               </span>
             </div>
 

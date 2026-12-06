@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useLocation, useOutletContext, Link } from 'react-router-dom'
 import { Fragment } from 'react'
 import PaymentButton from '../../components/payments/PaymentButton.jsx'
-import { paymentLabel } from '../../utils/payments.js'
+import { paymentLabel, paymentTextClass } from '../../utils/payments.js'
 import ReviewForm from '../../components/account/ReviewForm.jsx'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { api } from '../../utils/api.js'
@@ -28,7 +28,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
   const status = CLIENT_STATUS[b.status]
   const room = b.room || {}
   const RoomLink = room.is_active ? Link : 'div'
-  const paymentText = paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status)
+  const paymentText = paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status, b.status)
 
   return (
     <article className="flex flex-col gap-5 rounded-[22px] border border-line bg-white p-5 sm:flex-row sm:items-center">
@@ -42,7 +42,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
           </h3>
           <span className={`rounded-[14px] px-2.5 py-1 text-[13px] font-bold ${status.cls}`}>{status.label}</span>
         </div>
-        <p className={`mt-2 text-sm font-bold ${b.is_paid ? 'text-success' : 'text-warning'}`}>{paymentText}</p>
+        <p className={`mt-2 text-sm font-bold ${paymentTextClass(b.is_paid, b.payment?.status, b.status)}`}>{paymentText}</p>
         <p className="mt-2 text-[16px] font-bold">{formatSlot(b.start_time, b.end_time)}</p>
         <p className="mt-1 text-[14px] text-muted">
           {room.address?.replace('Ростов-на-Дону, ', '')} · {formatPrice(b.total_price)} · № {b.booking_number}

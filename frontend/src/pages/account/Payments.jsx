@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { api } from '../../utils/api.js'
-import { paymentLabel } from '../../utils/payments.js'
+import { paymentLabel, paymentTextClass } from '../../utils/payments.js'
 import { CLIENT_STATUS } from '../../utils/bookings.js'
 import { formatDate, formatPrice } from '../../utils/format.js'
 
@@ -63,8 +63,8 @@ export default function Payments() {
                     <span className={`rounded-[14px] px-2.5 py-1 text-[13px] font-bold whitespace-nowrap ${st.cls}`}>
                       {st.label}
                     </span>
-                    <p className={`mt-2 text-sm ${b.is_paid ? 'text-success' : 'text-warning'}`}>
-                      {paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status)}
+                    <p className={`mt-2 text-sm ${paymentTextClass(b.is_paid, b.payment?.status, b.status)}`}>
+                      {paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status, b.status)}
                     </p>
                   </td>
                   <td className="px-5 py-4 text-right">

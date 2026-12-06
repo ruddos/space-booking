@@ -5,7 +5,7 @@ import { api } from '../../utils/api.js'
 import { CLIENT_STATUS } from '../../utils/bookings.js'
 import { formatPrice } from '../../utils/format.js'
 
-import { PAYMENT_METHODS, paymentLabel } from '../../utils/payments.js'
+import { PAYMENT_METHODS, paymentLabel, paymentTextClass } from '../../utils/payments.js'
 import PaymentButton from '../../components/payments/PaymentButton.jsx'
 
 // электронный чек: открывается отдельной страницей, сохраняется в pdf через печать
@@ -120,7 +120,7 @@ export default function Receipt() {
             </>
           ) : (
             <div className="space-y-3">
-              <div className="font-bold text-warning">{paymentLabel(false, r.payment.payment_method, r.payment.payment_status)}</div>
+              <div className={`font-bold ${paymentTextClass(false, r.payment.payment_status, r.status)}`}>{paymentLabel(false, r.payment.payment_method, r.payment.payment_status, r.status)}</div>
               {r.payment.payment_method && <p>Способ оплаты: {PAYMENT_METHODS[r.payment.payment_method] || r.payment.payment_method}</p>}
               {r.payment.payment_number && <p>Платёж {r.payment.payment_number}</p>}
               {booking && ['pending', 'confirmed'].includes(r.status) && new Date(booking.end_time) > new Date() && (
