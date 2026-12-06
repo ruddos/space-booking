@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import PageTitle from '../../components/admin/PageTitle.jsx'
+import { useOutletContext } from 'react-router-dom'
+import { useApiList } from '../../utils/useApiList.js'
 import { api } from '../../utils/api.js'
 
 const TYPES = {
@@ -9,28 +11,18 @@ const TYPES = {
 }
 
 export default function Notifications() {
-  const [list, setList] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [readStatus,setReadStatus] = useState('')
+  const [type,setType] = useState('')
+  const [error,setError] = useState('')
+  const {items:list,loading,error:loadError,reload} = useApiList('/notifications',{is_read:readStatus,type})
+  const {unread, refreshUnread} = useOutletContext()
 
-  useEffect(() => {
-    api('/notifications')
-      .then(setList)
-      .catch(() => setList([]))
-      .finally(() => setLoading(false))
-  }, [])
-
-  async function read(n) {
-    if (n.is_read) return
-    setList((l) => l.map((x) => (x.id === n.id ? { ...x, is_read: true } : x)))
-    await api(`/notifications/${n.id}/read`, { method: 'PATCH' }).catch(() => {})
+  async function mark(path,method) {
+    try { await api(path,{method}); reload(); refreshUnread(); setError('') }
+    catch (e) { setError(e.message) }
   }
-
-  async function readAll() {
-    setList((l) => l.map((x) => ({ ...x, is_read: true })))
-    await api('/notifications/read-all', { method: 'POST' }).catch(() => {})
-  }
-
-  const unread = list.filter((n) => !n.is_read).length
+  const read = n => !n.is_read && mark('/notifications/'+n.id+'/read','PATCH')
+  const readAll = () => mark('/notifications/read-all','POST')
 
   return (
     <div>
@@ -46,6 +38,11 @@ export default function Notifications() {
         )}
       </PageTitle>
 
+      <div className="mt-4 flex flex-wrap gap-2">
+        <select aria-label="Прочитанность" className="rounded-xl border border-line p-2" value={readStatus} onChange={e => setReadStatus(e.target.value)}><option value="">Все уведомления</option><option value="false">Непрочитанные</option><option value="true">Прочитанные</option></select>
+        <select aria-label="Тип уведомления" className="rounded-xl border border-line p-2" value={type} onChange={e => setType(e.target.value)}><option value="">Все типы</option><option value="success">Успех</option><option value="warning">Предупреждение</option><option value="info">Информация</option></select>
+      </div>
+      {(error || loadError) && <p role="alert">{error || loadError}</p>}
       <ul className="mt-6 space-y-3">
         {list.map((n) => (
           <li key={n.id}>

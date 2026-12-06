@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import Breadcrumbs from '../components/Breadcrumbs.jsx'
 import Filters, { PRICE_MAX, PRICE_MIN } from '../components/catalog/Filters.jsx'
@@ -8,7 +8,7 @@ import PageLayout from '../components/PageLayout.jsx'
 import RoomCard from '../components/RoomCard.jsx'
 import { api } from '../utils/api.js'
 import { isoDate, plural } from '../utils/format.js'
-import { AREA_OPTIONS, CATEGORIES, FEATURES, SORTS, hasFeature, sortRooms } from '../utils/rooms.js'
+import { AREA_OPTIONS, CATEGORIES, FEATURES, SORTS } from '../utils/rooms.js'
 import { useFavorites } from '../utils/useFavorites.js'
 
 const PAGE = 6
@@ -18,7 +18,7 @@ const EMPTY = {
   priceTo: PRICE_MAX,
   areas: [],
   features: [],
-  metro: '',
+  metro: '', capacity: '', min_area: '', max_area: '',
   freeToday: false,
 }
 
@@ -61,14 +61,15 @@ export default function Catalog() {
   const priceFrom = useDebounced(filters.priceFrom)
   const priceTo = useDebounced(filters.priceTo)
 
-  // цену, категорию и «свободно сегодня» фильтрует бэкенд, остальное — на клиенте
+  const search = useDebounced(filters.metro.trim())
   useEffect(() => {
     let ignore = false
     setLoading(true)
     setError('')
     api('/rooms', {
       params: {
-        category,
+        capacity: filters.capacity, min_area: filters.min_area, max_area: filters.max_area,
+        category, search, sort, features: filters.features.join(','), area_range: filters.areas.join(','),
         date,
         min_price: priceFrom > PRICE_MIN ? priceFrom : undefined,
         max_price: priceTo < PRICE_MAX ? priceTo : undefined,
@@ -81,18 +82,9 @@ export default function Catalog() {
     return () => {
       ignore = true
     }
-  }, [category, date, priceFrom, priceTo, filters.freeToday])
+  }, [category, date, priceFrom, priceTo, filters.freeToday, filters.areas, filters.features, filters.capacity, filters.min_area, filters.max_area, search, sort])
 
-  const result = useMemo(() => {
-    const metro = filters.metro.trim().toLowerCase()
-    const list = rooms.filter(
-      (r) =>
-        (!filters.areas.length || AREA_OPTIONS.some((o) => filters.areas.includes(o.key) && o.test(r.area))) &&
-        filters.features.every((f) => hasFeature(r, f)) &&
-        (!metro || [r.metro, r.address, r.name].some((v) => v?.toLowerCase().includes(metro))),
-    )
-    return sortRooms(list, sort)
-  }, [rooms, filters, sort])
+  const result = rooms
 
   useEffect(() => setShown(PAGE), [category, filters, sort])
 
@@ -110,6 +102,9 @@ export default function Catalog() {
 
   // активные фильтры чипсами над списком
   const chips = [
+    ...[['capacity','Гостей от'],['min_area','Площадь от'],['max_area','Площадь до']].filter(([key]) => filters[key]).map(([key,title]) => ({
+      label: title + ' ' + filters[key], remove: () => setFilters({...filters,[key]:''})
+    })),
     ...filters.features.map((key) => ({
       label: FEATURES.find((f) => f.key === key).label,
       remove: () => setFilters({ ...filters, features: filters.features.filter((f) => f !== key) }),

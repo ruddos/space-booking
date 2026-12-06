@@ -10,7 +10,6 @@ import { QUICK_FILTERS } from '../components/home/SearchBar.jsx'
 import { api } from '../utils/api.js'
 import { useFavorites } from '../utils/useFavorites.js'
 import { isoDate } from '../utils/format.js'
-import { hasFeature } from '../utils/rooms.js'
 
 const emptyFilters = () => ({ category: '', time: '', date: isoDate() })
 
@@ -19,15 +18,6 @@ const TIME_RANGES = {
   morning: [0, 12],
   day: [12, 17],
   evening: [17, 24],
-}
-
-function inTimeRange(room, time) {
-  if (!time) return true
-  const [from, to] = TIME_RANGES[time]
-  return room.today_available_slots.some((t) => {
-    const h = parseInt(t, 10)
-    return h >= from && h < to
-  })
 }
 
 export default function Home() {
@@ -52,8 +42,9 @@ export default function Home() {
   const params = useMemo(() => {
     const p = { category: applied.category, date: applied.date }
     QUICK_FILTERS.filter((f) => quick.includes(f.key)).forEach((f) => {
-      if (!f.params.search) Object.assign(p, f.params)
+      if (f.params) Object.assign(p, f.params)
     })
+    p.features = quick.filter(key => ['cyclorama','daylight','makeup'].includes(key)).join(',')
     return p
   }, [applied.category, applied.date, quick])
 
@@ -65,10 +56,18 @@ export default function Home() {
       .then(async (data) => {
         // Каталог отдаёт только четыре первых окна. Для фильтра по времени
         // берём полный день, иначе вечер скрывается за утренними слотами.
-        if (applied.time) data = await Promise.all(data.map(async (room) => {
-          const day = await api(`/rooms/${room.id}/available-slots`, { params: { date: applied.date } })
-          return { ...room, today_available_slots: day.slots.filter((s) => s.is_available).map((s) => s.time) }
-        }))
+        if (applied.time) {
+          const [from, to] = TIME_RANGES[applied.time]
+          data = await Promise.all(data.map(async room => {
+            const day = await api(`/rooms/${room.id}/available-slots`, {params: {date: applied.date}})
+            const times = day.slots.filter(slot => {
+              const hour = Number(slot.time.slice(0, 2))
+              return slot.is_available && hour >= from && hour < to
+            }).map(slot => slot.time)
+            return {...room, today_available_slots: times}
+          }))
+          data = data.filter(room => room.today_available_slots.length > 0)
+        }
         if (!ignore) setRooms(data)
       })
       .catch((e) => {
@@ -82,19 +81,7 @@ export default function Home() {
     }
   }, [params, applied.time, applied.date])
 
-  const visibleRooms = useMemo(() => {
-    const features = quick.filter((key) => ['cyclorama', 'daylight', 'makeup'].includes(key))
-    const list = rooms.filter((r) => inTimeRange(r, applied.time) && features.every((key) => hasFeature(r, key))).map((r) => ({
-      ...r,
-      today_available_slots: applied.time ? r.today_available_slots.filter((t) => {
-        const [from, to] = TIME_RANGES[applied.time]
-        return parseInt(t, 10) >= from && parseInt(t, 10) < to
-      }) : r.today_available_slots,
-    }))
-    if (filtered) return list
-    // без фильтров — 4 зала, сначала те, где есть свободные окна
-    return [...list].sort((a, b) => b.today_available_slots.length - a.today_available_slots.length).slice(0, 4)
-  }, [rooms, applied.time, filtered, quick])
+  const visibleRooms = filtered ? rooms : rooms.slice(0, 4)
 
   // в hero показываем зал, у которого есть свободные окна сегодня
   const featured = allRooms.find((r) => r.today_available_slots.length) || allRooms[0]

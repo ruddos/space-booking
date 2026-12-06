@@ -94,6 +94,7 @@ export default function Filters({ value, onChange, onReset, found, onShow }) {
         </div>
       </div>
 
+      <div className="mt-5 grid gap-2">{[['capacity','Вместимость от, чел.'],['min_area','Площадь от, м²'],['max_area','Площадь до, м²']].map(([key,title]) => <label key={key} className="flex items-center justify-between gap-2 text-sm">{title}<input type="number" min="1" value={value[key]} onChange={e => set({[key]:e.target.value})} className="w-20 rounded-lg border border-line p-2"/></label>)}</div>
       <h3 className="mt-7 text-[15px] font-bold">Площадь</h3>
       <div className="mt-3 flex flex-wrap gap-2">
         {AREA_OPTIONS.map((o) => {

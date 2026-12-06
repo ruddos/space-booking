@@ -23,14 +23,10 @@ export function roomBadge(room) {
 }
 
 export function roomMeta(room) {
-  const size = room.category === 'Коворкинги' ? `${room.capacity} мест` : `${room.area} м²`
+  const size = room.category === 'Коворкинги' ? `${room.capacity} мест` : room.area ? `${room.area} м²` : ''
   return [room.metro, size].filter(Boolean).join(' · ')
 }
 
-const text = (room) =>
-  [room.description, ...(room.amenities || []).map((a) => a.name)].join(' ').toLowerCase()
-
-// фильтры «Особенности» в каталоге — ищем по оборудованию и описанию
 export const FEATURES = [
   { key: 'cyclorama', label: 'Циклорама', words: ['циклорам'] },
   { key: 'daylight', label: 'Дневной свет', words: ['дневн', 'окна'] },
@@ -39,12 +35,6 @@ export const FEATURES = [
   { key: 'parking', label: 'Парковка', words: ['парков'] },
   { key: 'pets', label: 'Можно с животными', words: ['животн'] },
 ]
-
-export const hasFeature = (room, key) => {
-  const f = FEATURES.find((x) => x.key === key)
-  const t = text(room)
-  return f.words.some((w) => t.includes(w))
-}
 
 // короткие теги на карточку каталога
 const TAGS = [
@@ -79,20 +69,7 @@ export const SORTS = [
   { key: 'rating', label: 'По рейтингу' },
 ]
 
-export function sortRooms(list, key) {
-  const arr = [...list]
-  if (key === 'cheap') return arr.sort((a, b) => a.price_per_hour - b.price_per_hour)
-  if (key === 'expensive') return arr.sort((a, b) => b.price_per_hour - a.price_per_hour)
-  if (key === 'rating') return arr.sort((a, b) => b.rating - a.rating)
-  // рекомендуем: сначала со свободными окнами, потом по рейтингу и отзывам
-  return arr.sort(
-    (a, b) =>
-      Number(b.today_available_slots.length > 0) - Number(a.today_available_slots.length > 0) ||
-      b.rating * Math.log(b.reviews_count + 1) - a.rating * Math.log(a.reviews_count + 1),
-  )
-}
-
-const withCity = (address = '') => (address.includes('Ростов-на-Дону') ? address : `Ростов-на-Дону, ${address}`)
+const withCity = (address = '') => (address?.includes('Ростов-на-Дону') ? address : `Ростов-на-Дону, ${address || ''}`)
 
 export function mapUrl(address) {
   const fullAddress = withCity(address).trim()

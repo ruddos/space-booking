@@ -20,12 +20,15 @@ export default function AccountLayout() {
   const location = useLocation()
   const [unread, setUnread] = useState(0)
 
+  const [revision,setRevision] = useState(0)
   // счетчик непрочитанных обновляем при переходах по кабинету
   useEffect(() => {
-    api('/notifications')
-      .then((list) => setUnread(list.filter((n) => !n.is_read).length))
-      .catch(() => setUnread(0))
-  }, [location.pathname])
+    let current = true
+    api('/notifications',{params:{is_read:false}})
+      .then((list) => current && setUnread(list.length))
+      .catch(() => current && setUnread(0))
+    return () => {current = false}
+  }, [location.pathname,revision])
 
   function exit() {
     logout()
@@ -81,7 +84,7 @@ export default function AccountLayout() {
         </aside>
 
         <div className="min-w-0">
-          <Outlet />
+          <Outlet context={{unread, refreshUnread: () => setRevision(n => n+1)}} />
         </div>
       </div>
     </PageLayout>

@@ -10,9 +10,9 @@ export const TIME_OPTIONS = [
 ]
 
 export const QUICK_FILTERS = [
-  { key: 'cyclorama', label: 'Циклорама', params: { search: 'циклорам' } },
-  { key: 'daylight', label: 'Дневной свет', params: { search: 'дневн' } },
-  { key: 'makeup', label: 'Гримёрка', params: { search: 'гримёр' } },
+  { key: 'cyclorama', label: 'Циклорама' },
+  { key: 'daylight', label: 'Дневной свет' },
+  { key: 'makeup', label: 'Гримёрка' },
   { key: 'cheap', label: 'До 3 000 ₽/час', params: { max_price: 3000 } },
   { key: 'free', label: 'Есть свободное время', params: { only_available_today: true } },
 ]

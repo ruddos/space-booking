@@ -55,21 +55,24 @@ function Newsletter() {
 }
 
 export default function Blog() {
+  const [search, setSearch] = useState('')
   const [category, setCategory] = useState('Все')
+  const [error,setError] = useState('')
   const [posts, setPosts] = useState([])
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
     let ignore = false
     setLoading(true)
-    api('/blog/posts', { params: { category: category === 'Все' ? undefined : category } })
+    setError('')
+    api('/blog/posts', { params: { search, category: category === 'Все' ? undefined : category } })
       .then((data) => !ignore && setPosts(data))
-      .catch(() => !ignore && setPosts([]))
+      .catch(e => { if (!ignore) { setPosts([]); setError(e.message) } })
       .finally(() => !ignore && setLoading(false))
     return () => {
       ignore = true
     }
-  }, [category])
+  }, [category, search])
 
   // большая карточка — только для «Все», в остальных разделах обычная сетка
   const featured = category === 'Все' ? posts.find((p) => p.is_featured) : null
@@ -84,6 +87,7 @@ export default function Blog() {
         </p>
 
         <div className="mt-8 flex flex-wrap gap-2">
+          <input aria-label="Поиск статей" placeholder="Поиск статей" className="rounded-xl border border-line px-3" value={search} onChange={e => setSearch(e.target.value)}/>
           {CATEGORIES.map((c) => (
             <button
               key={c}
@@ -98,6 +102,7 @@ export default function Blog() {
           ))}
         </div>
 
+        {error && <p className="mt-4 text-danger" role="alert">{error}</p>}
         {featured && (
           <article className="mt-8 grid overflow-hidden rounded-[28px] bg-dark text-white md:grid-cols-2 xl:grid-cols-[1.1fr_1fr]">
             <img src={featured.image_url} alt="" className="h-[260px] w-full object-cover md:h-[400px]" />
