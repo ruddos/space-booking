@@ -1,95 +1,32 @@
-from collections import Counter
-import math
-import random
-import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, date, time, timedelta
-from typing import Optional, List
-
-from fastapi import FastAPI, Depends, HTTPException, Query, status
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text, and_, or_, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy import text
 
-from database import init_db, get_db, engine
-from models import (
-    Room, RoomAmenity, Schedule, Booking, BookingStatus,
-    User, UserRole, Review, Favorite, BlogPost, ContactMessage,
-    Studio, Service, ServiceCategory, BookingService, PromoCode, Payment, PaymentStatus,
-    PaymentMethod, BookingStatusLog, Notification
-)
-from schemas import (
-    RoomCreate, RoomUpdate, RoomResponse, RoomDetailResponse,
-    SlotResponse, AvailableSlotsResponse,
-    BookingCreate, BookingResponse, BookingStatusUpdate, BookingCancelRequest,
-    RefundPreviewResponse, ScheduleResponse, ScheduleItemUpdate,
-    ContactMessageResponse,
-    UserCreate, UserLogin, UserResponse, TokenResponse,
-    UserProfileUpdate, AdminUserCreate, AdminUserUpdate,
-    BlogPostResponse, BlogPostCreate, BlogPostUpdate,
-    ContactMessageCreate, NewsletterSubscribe,
-    ServiceResponse, ServiceCreate, ServiceUpdate,
-    PromoValidateRequest, PromoValidateResponse,
-    PromoCodeCreate, PromoCodeUpdate, PromoCodeResponse,
-    PriceCalculationRequest, PriceCalculationResponse,
-    PaymentResponse, BookingStatusLogResponse, NotificationResponse,
-    ReviewCreate, ReviewResponse, LatestReviewResponse,
-    AdminStatsResponse
-)
-from services.pricing_service import calculate_pricing_breakdown
-from services.booking_service import (
-    calculate_cancellation_refund, check_overbooking,
-    generate_booking_number, generate_payment_number,
-    sync_completed_bookings, refresh_bookings_lifecycle
-)
-from services.room_service import (
-    TIME_OF_DAY_RANGES,
-    schedule_bounds as _schedule_bounds,
-    paginate as _paginate,
-    calculate_slots,
-    apply_room_filters as _apply_room_filters,
-    recalc_room_rating,
-    ensure_studio_exists as _ensure_studio_exists,
-    ensure_no_future_active_bookings_for_room as _ensure_no_future_active_bookings_for_room,
-)
-from auth import (
-    hash_password, verify_password,
-    create_access_token, get_current_user, get_current_admin,
-    ACCESS_TOKEN_EXPIRE_MINUTES
-)
-from routers.auth import (
-    router as auth_router,
-    ensure_unique_user_email as _ensure_unique_user_email,
-    delete_user_and_recalc_reviews as _delete_user_and_recalc_reviews,
-)
-from routers.rooms import router as rooms_router
-from routers.reviews import router as reviews_router, delete_review_and_recalc as _delete_review_and_recalc
-from services.booking_helpers import (
-    ADDITIONAL_SERVICES_PRICING,
-    resolve_active_services as _resolve_active_services,
-    resolve_valid_promo as _resolve_valid_promo,
-    normalize_and_validate_interval as _normalize_and_validate_interval,
-    determine_restore_status as _determine_restore_status,
-    cancel_booking_with_reason as _cancel_booking_with_reason,
-    restore_cancelled_booking as _restore_cancelled_booking,
-)
-from routers.content import router as content_router
-from routers.pricing import router as pricing_router
-from routers.bookings import router as bookings_router
-from routers.payments import router as payments_router
+from database import engine, init_db
 from routers.admin_bookings import router as admin_bookings_router
-from routers.admin_rooms import router as admin_rooms_router
 from routers.admin_catalog import router as admin_catalog_router
+from routers.admin_content import router as admin_content_router
+from routers.admin_rooms import router as admin_rooms_router
+from routers.auth import router as auth_router
+from routers.bookings import router as bookings_router
+from routers.content import router as content_router
+from routers.payments import router as payments_router
+from routers.pricing import router as pricing_router
+from routers.reviews import router as reviews_router
+from routers.rooms import router as rooms_router
+# Re-exported for seed.py and existing tests
+from services.room_service import calculate_slots, recalc_room_rating  # noqa: F401
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
     yield
 
+
 app = FastAPI(title="SPACE Booking API", lifespan=lifespan)
 
-# 1. CORS Middleware для React-фронтенда
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -106,7 +43,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Проверка соединения с базой данных
+
 @app.get("/api/check-db", tags=["System"])
 async def check_db():
     async with engine.connect() as conn:
@@ -116,269 +53,15 @@ async def check_db():
         tables = [row[0] for row in result.fetchall()]
         return {"status": "connected", "tables": tables}
 
-# --- 2. Аутентификация и пользователи (Auth) ---
+
 app.include_router(auth_router)
-
-# --- 3. Каталог залов и расписание (Rooms & Slots) ---
 app.include_router(rooms_router)
-
-# --- 3.1. Отзывы и рейтинги (Reviews) ---
 app.include_router(reviews_router)
-
-# --- Услуги, Промокоды и Калькулятор цен (Enterprise) ---
 app.include_router(pricing_router)
-
-# --- 4. Бронирования (Bookings) ---
 app.include_router(bookings_router)
-
 app.include_router(payments_router)
-
-# --- 6. Блог, контакты, подписка и уведомления ---
 app.include_router(content_router)
-
-# --- 9. Административная панель (Admin) ---
 app.include_router(admin_bookings_router)
-
-
-# --- 9.1. Admin CRUD: Площадки (Rooms) ---
 app.include_router(admin_rooms_router)
-
-# --- 9.2. Admin CRUD: Услуги и Промокоды ---
 app.include_router(admin_catalog_router)
-
-# --- 9.4. Admin CRUD: Блог (BlogPosts) ---
-
-@app.get("/api/admin/blog/posts", response_model=List[BlogPostResponse], tags=["Admin"])
-async def admin_list_blog_posts(
-    category: Optional[str] = Query(None, description="Фильтр по категории"),
-    search: Optional[str] = Query(None, description="Поиск по заголовку или описанию"),
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    query = select(BlogPost)
-    if category and category != "Все":
-        query = query.where(BlogPost.category.ilike(f"%{category}%"))
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        query = query.where(or_(BlogPost.title.ilike(term), BlogPost.description.ilike(term)))
-    query = query.order_by(BlogPost.created_at.desc())
-    res = await db.execute(query)
-    return res.scalars().all()
-
-
-@app.post("/api/admin/blog/posts", response_model=BlogPostResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
-async def admin_create_blog_post(
-    post_data: BlogPostCreate,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    post = BlogPost(**post_data.model_dump())
-    db.add(post)
-    await db.commit()
-    await db.refresh(post)
-    return post
-
-
-@app.patch("/api/admin/blog/posts/{post_id}", response_model=BlogPostResponse, tags=["Admin"])
-async def admin_update_blog_post(
-    post_id: int,
-    post_data: BlogPostUpdate,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    res = await db.execute(select(BlogPost).where(BlogPost.id == post_id))
-    post = res.scalar_one_or_none()
-    if not post:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
-
-    for field, value in post_data.model_dump(exclude_unset=True).items():
-        setattr(post, field, value)
-
-    await db.commit()
-    await db.refresh(post)
-    return post
-
-
-@app.delete("/api/admin/blog/posts/{post_id}", tags=["Admin"])
-async def admin_delete_blog_post(
-    post_id: int,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    res = await db.execute(select(BlogPost).where(BlogPost.id == post_id))
-    post = res.scalar_one_or_none()
-    if not post:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
-
-    await db.delete(post)
-    await db.commit()
-    return {"status": "deleted", "id": post_id}
-
-
-# --- 9.5. Admin CRUD: Пользователи (Users) ---
-
-@app.get("/api/admin/users", response_model=List[UserResponse], tags=["Admin"])
-async def admin_list_users(
-    search: Optional[str] = Query(None, description="Поиск по имени, email или телефону"),
-    role: Optional[UserRole] = Query(None, description="Фильтр по роли: client, admin"),
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    query = select(User)
-    if role is not None:
-        query = query.where(User.role == role)
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        query = query.where(
-            or_(
-                User.full_name.ilike(term),
-                User.email.ilike(term),
-                User.phone.ilike(term),
-            )
-        )
-    query = query.order_by(User.id.asc())
-    res = await db.execute(query)
-    return res.scalars().all()
-
-
-@app.get("/api/admin/users/{user_id}", response_model=UserResponse, tags=["Admin"])
-async def admin_get_user(
-    user_id: int,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    res = await db.execute(select(User).where(User.id == user_id))
-    user = res.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-    return user
-
-
-@app.post("/api/admin/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED, tags=["Admin"])
-async def admin_create_user(
-    user_data: AdminUserCreate,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    normalized_email = await _ensure_unique_user_email(db, user_data.email)
-    new_user = User(
-        email=normalized_email,
-        hashed_password=hash_password(user_data.password),
-        full_name=user_data.full_name.strip(),
-        phone=user_data.phone,
-        role=user_data.role,
-    )
-    db.add(new_user)
-    await db.commit()
-    await db.refresh(new_user)
-    return new_user
-
-
-@app.patch("/api/admin/users/{user_id}", response_model=UserResponse, tags=["Admin"])
-async def admin_update_user(
-    user_id: int,
-    user_data: AdminUserUpdate,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    res = await db.execute(select(User).where(User.id == user_id))
-    user = res.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-
-    updates = user_data.model_dump(exclude_unset=True)
-    new_password = updates.pop("password", None)
-
-    if "email" in updates and updates["email"] is not None:
-        updates["email"] = await _ensure_unique_user_email(db, updates["email"], exclude_user_id=user.id)
-
-    if "role" in updates and updates["role"] is not None:
-        if user.id == admin.id and updates["role"] != UserRole.ADMIN:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Нельзя снять роль администратора с самого себя"
-            )
-
-    if new_password is not None:
-        user.hashed_password = hash_password(new_password)
-
-    for field, value in updates.items():
-        setattr(user, field, value)
-
-    await db.commit()
-    await db.refresh(user)
-    return user
-
-
-@app.delete("/api/admin/users/{user_id}", tags=["Admin"])
-async def admin_delete_user(
-    user_id: int,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    if user_id == admin.id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Нельзя удалить свой аккаунт из панели администратора"
-        )
-
-    res = await db.execute(select(User).where(User.id == user_id))
-    user = res.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-
-    deleted_id = await _delete_user_and_recalc_reviews(db, user)
-    return {"status": "deleted", "id": deleted_id}
-
-
-# --- 9.6. Дополнительные сценарии: аудит, расписания, обращения и модерация отзывов ---
-
-
-@app.get("/api/admin/contact-messages", response_model=List[ContactMessageResponse], tags=["Admin"])
-async def admin_list_contact_messages(
-    search: Optional[str] = Query(None, description="Поиск по имени, email, теме или тексту"),
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    query = select(ContactMessage)
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        query = query.where(
-            or_(
-                ContactMessage.name.ilike(term),
-                ContactMessage.email.ilike(term),
-                ContactMessage.topic.ilike(term),
-                ContactMessage.message.ilike(term),
-            )
-        )
-    query = query.order_by(ContactMessage.created_at.desc(), ContactMessage.id.desc())
-    res = await db.execute(query)
-    return res.scalars().all()
-
-
-@app.delete("/api/admin/contact-messages/{msg_id}", tags=["Admin"])
-async def admin_delete_contact_message(
-    msg_id: int,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    msg = (await db.execute(select(ContactMessage).where(ContactMessage.id == msg_id))).scalar_one_or_none()
-    if not msg:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Обращение не найдено")
-
-    await db.delete(msg)
-    await db.commit()
-    return {"status": "deleted", "id": msg_id}
-
-
-@app.delete("/api/admin/reviews/{review_id}", tags=["Admin"])
-async def admin_delete_review(
-    review_id: int,
-    admin: User = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    review = (await db.execute(select(Review).where(Review.id == review_id))).scalar_one_or_none()
-    if not review:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Отзыв не найден")
-
-    return await _delete_review_and_recalc(db, review)
+app.include_router(admin_content_router)
