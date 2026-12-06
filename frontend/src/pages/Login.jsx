@@ -106,8 +106,8 @@ export default function Login() {
           <form onSubmit={submit} className="mt-6 space-y-4">
             {isRegister && (
               <>
-                <Field label="Имя и фамилия" value={form.full_name} onChange={set('full_name')} required autoComplete="name" />
-                <Field label="Телефон" type="tel" value={form.phone} onChange={set('phone')} placeholder="+7" autoComplete="tel" />
+                <Field label="Имя и фамилия" minLength={2} maxLength={100} value={form.full_name} onChange={set('full_name')} required autoComplete="name" />
+                <Field label="Телефон" maxLength={20} type="tel" value={form.phone} onChange={set('phone')} placeholder="+7" autoComplete="tel" />
               </>
             )}
             <Field
@@ -125,7 +125,7 @@ export default function Login() {
               value={form.password}
               onChange={set('password')}
               required
-              minLength={isRegister ? 6 : undefined}
+              minLength={isRegister ? 6 : undefined} maxLength={128}
               autoComplete={isRegister ? 'new-password' : 'current-password'}
             />
 

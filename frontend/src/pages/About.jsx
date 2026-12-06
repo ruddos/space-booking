@@ -65,7 +65,7 @@ function ContactForm() {
       <div className="mt-5 grid gap-4 sm:grid-cols-2">
         <label>
           <span className="mb-2 block text-[13px] font-bold text-muted">Имя</span>
-          <input required value={form.name} onChange={set('name')} autoComplete="name" className={inputCls} />
+          <input required minLength={2} maxLength={100} value={form.name} onChange={set('name')} autoComplete="name" className={inputCls} />
         </label>
         <label>
           <span className="mb-2 block text-[13px] font-bold text-muted">Email</span>
@@ -83,7 +83,7 @@ function ContactForm() {
         <label className="sm:col-span-2">
           <span className="mb-2 block text-[13px] font-bold text-muted">Сообщение</span>
           <textarea
-            required
+            required minLength={5} maxLength={2000}
             rows={5}
             value={form.message}
             onChange={set('message')}
