@@ -7,24 +7,30 @@ const days = ['Понедельник', 'Вторник', 'Среда', 'Чет�
 function Week({ items, path }) {
   const [week, setWeek] = useState(() => days.map((_, day) => items.find((i) => i.day_of_week === day) || null))
   const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const change = (day, value) => {
     setWeek(week.map((v, i) => (i === day ? value : v)))
     setMessage('')
+    setError('')
   }
   async function save(e) {
     e.preventDefault()
     setBusy(true)
+    setMessage('')
+    setError('')
     try {
       await api(path, {
         method: 'PUT',
         body: week
           .filter(Boolean)
-          .map(({ day_of_week, open_time, close_time }) => ({ day_of_week, open_time, close_time })),
+          .map(({ day_of_week, open_time, close_time }) => ({
+            day_of_week, open_time: `${open_time.slice(0, 5)}:00`, close_time: `${close_time.slice(0, 5)}:00`,
+          })),
       })
       setMessage('Расписание сохранено')
     } catch (err) {
-      setMessage(err.message)
+      setError(err.message)
     } finally {
       setBusy(false)
     }
@@ -59,7 +65,9 @@ function Week({ items, path }) {
         ))}
         <button className="mt-2 font-bold text-accent">Сохранить расписание</button>
       </fieldset>
-      <p role="status">{message}</p>
+      <p className="text-sm text-muted">Закрытие в 00:00 означает полночь следующего дня.</p>
+      {error && <p role="alert" className="rounded-xl bg-danger-light p-3 text-danger">{error}</p>}
+      {message && <p role="status" className="text-success">{message}</p>}
     </form>
   )
 }
