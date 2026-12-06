@@ -1107,6 +1107,7 @@ async def test_cash_payment_confirm_and_stale_pending_expiration():
             stale_row = next((b for b in r_list.json() if b["id"] == stale_id), None)
             assert stale_row is not None
             assert stale_row["status"] == "cancelled"
+            assert stale_row["payment"]["status"] == "failed"
             assert "15 минут" in (stale_row["cancellation_reason"] or "")
 
             # 2. Оплата "наличными" подтверждает бронь, но НЕ помечает её оплаченной (is_paid=False)
@@ -1121,6 +1122,7 @@ async def test_cash_payment_confirm_and_stale_pending_expiration():
             )
             assert r_cash_b.status_code == 201
             cash_booking_id = r_cash_b.json()["id"]
+            assert r_cash_b.json()["payment"]["status"] == "pending"
 
             r_pay_cash = await client.post(
                 f"/api/bookings/{cash_booking_id}/pay?payment_method=cash",
@@ -1129,6 +1131,14 @@ async def test_cash_payment_confirm_and_stale_pending_expiration():
             assert r_pay_cash.status_code == 200
             assert r_pay_cash.json()["is_paid"] is False
             assert r_pay_cash.json()["payment"]["status"] == "pending"
+
+            r_my_cash = await client.get("/api/bookings/my", headers=client_headers, params={"tab": "upcoming"})
+            assert r_my_cash.status_code == 200
+            my_cash_row = next((b for b in r_my_cash.json() if b["id"] == cash_booking_id), None)
+            assert my_cash_row is not None
+            assert my_cash_row["is_paid"] is False
+            assert my_cash_row["payment"]["payment_method"] == "cash"
+            assert my_cash_row["payment"]["status"] == "pending"
 
             # Чек показывает неоплачено, предпросмотр возврата -> 0
             r_prev = await client.get(f"/api/bookings/{cash_booking_id}/refund-preview", headers=client_headers)
@@ -1142,6 +1152,8 @@ async def test_cash_payment_confirm_and_stale_pending_expiration():
             )
             assert r_confirm.status_code == 200
             assert r_confirm.json()["is_paid"] is True
+            assert r_confirm.json()["payment"]["status"] == "paid"
+            assert r_confirm.json()["payment"]["payment_method"] == "cash"
     finally:
         async with async_session_maker() as session:
             for bid in (stale_id, cash_booking_id):

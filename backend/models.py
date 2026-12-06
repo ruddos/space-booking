@@ -187,6 +187,20 @@ class Booking(Base):
         except Exception:
             return False
 
+    @property
+    def payment(self) -> "Payment | None":
+        try:
+            if not self.payments:
+                return None
+            return (
+                next((p for p in self.payments if p.status == PaymentStatus.PAID), None)
+                or next((p for p in self.payments if p.status == PaymentStatus.REFUNDED), None)
+                or next((p for p in self.payments if p.status == PaymentStatus.PENDING), None)
+                or self.payments[-1]
+            )
+        except Exception:
+            return None
+
 # 4. Связующая таблица брони и платных услуг (3НФ)
 class BookingService(Base):
     __tablename__ = "booking_services"

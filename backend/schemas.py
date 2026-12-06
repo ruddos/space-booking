@@ -154,6 +154,19 @@ class BookingCreate(BaseModel):
     def check_contact_phone(cls, v: Optional[str]) -> Optional[str]:
         return _validate_optional_phone(v)
 
+class PaymentResponse(BaseModel):
+    id: int
+    payment_number: str
+    booking_id: int
+    amount: int
+    status: str
+    payment_method: str
+    transaction_id: Optional[str] = None
+    paid_at: Optional[datetime] = None
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+
 class BookingResponse(BaseModel):
     id: int
     booking_number: Optional[str] = None
@@ -175,6 +188,7 @@ class BookingResponse(BaseModel):
     room: Optional[RoomResponse] = None
     has_review: bool = False
     is_paid: bool = False
+    payment: Optional[PaymentResponse] = None
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -267,18 +281,6 @@ class PriceCalculationResponse(BaseModel):
     services_subtotal: int
     promo_discount_amount: int
     final_total: int
-
-class PaymentResponse(BaseModel):
-    id: int
-    payment_number: str
-    booking_id: int
-    amount: int
-    status: str
-    payment_method: str
-    transaction_id: Optional[str] = None
-    paid_at: Optional[datetime] = None
-    created_at: datetime
-    model_config = ConfigDict(from_attributes=True)
 
 class BookingStatusLogResponse(BaseModel):
     id: int
