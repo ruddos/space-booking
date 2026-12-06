@@ -262,6 +262,25 @@ async def update_me(
     return current_user
 
 
+async def _delete_user_and_recalc_reviews(db: AsyncSession, user: User) -> int:
+    """Удаляет пользователя и пересчитывает рейтинг залов, отзывы о которых удаляются вместе с его бронями."""
+    affected_room_ids = set(
+        (
+            await db.execute(
+                select(Review.room_id)
+                .join(Booking, Review.booking_id == Booking.id)
+                .where(Booking.user_id == user.id)
+            )
+        ).scalars().all()
+    )
+    deleted_id = user.id
+    await db.delete(user)
+    await db.commit()
+    for rid in affected_room_ids:
+        await recalc_room_rating(db, rid)
+    return deleted_id
+
+
 @app.delete(
     "/api/auth/me",
     tags=["Auth"]
@@ -283,9 +302,7 @@ async def delete_me(
                 detail="Нельзя удалить единственного администратора"
             )
 
-    deleted_id = current_user.id
-    await db.delete(current_user)
-    await db.commit()
+    deleted_id = await _delete_user_and_recalc_reviews(db, current_user)
     return {"status": "deleted", "id": deleted_id}
 
 # --- 3. Каталог залов и расписание (Rooms & Slots) ---
@@ -1346,7 +1363,8 @@ async def get_booking_receipt(
         .options(
             selectinload(Booking.room).selectinload(Room.studio),
             selectinload(Booking.services).selectinload(BookingService.service),
-            selectinload(Booking.payments)
+            selectinload(Booking.payments),
+            selectinload(Booking.user),
         )
         .where(Booking.id == booking_id)
     )
@@ -1445,9 +1463,9 @@ async def get_booking_receipt(
         "date": booking.start_time.strftime("%d.%m.%Y"),
         "time_interval": f"{booking.start_time.strftime('%H:%M')} – {booking.end_time.strftime('%H:%M')}",
         "customer": {
-            "name": booking.contact_name or current_user.full_name,
-            "phone": booking.contact_phone or current_user.phone,
-            "email": current_user.email
+            "name": booking.contact_name or (booking.user.full_name if booking.user else current_user.full_name),
+            "phone": booking.contact_phone or (booking.user.phone if booking.user else current_user.phone),
+            "email": booking.user.email if booking.user else current_user.email
         },
         "items": items,
         "discount_amount": booking.discount_amount,
@@ -2537,9 +2555,8 @@ async def admin_delete_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
 
-    await db.delete(user)
-    await db.commit()
-    return {"status": "deleted", "id": user_id}
+    deleted_id = await _delete_user_and_recalc_reviews(db, user)
+    return {"status": "deleted", "id": deleted_id}
 
 
 # --- 9.6. Дополнительные сценарии: предпросмотр возврата, аудит, расписания, обращения и модерация отзывов ---

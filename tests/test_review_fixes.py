@@ -1526,3 +1526,120 @@ async def test_strict_status_restore_cash_receipt_started_cancel_and_room_protec
                 if r:
                     await session.delete(r)
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_admin_receipt_uses_owner_email_and_user_delete_recalculates_room_rating():
+    await init_db()
+    async with async_session_maker() as session:
+        admin = (await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))).scalar_one()
+        base_room = (await session.execute(select(Room).limit(1))).scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    now = datetime.now()
+    ts = int(now.timestamp() * 1000)
+    temp_room_id = None
+    temp_user_id = None
+    temp_booking_id = None
+
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_room = await client.post(
+                "/api/admin/rooms",
+                headers=admin_headers,
+                json={
+                    "studio_id": base_room.studio_id,
+                    "name": f"Rating Recalc {ts}",
+                    "category": "Фотостудия",
+                    "description": "Проверка пересчета рейтинга при удалении пользователя",
+                    "price_per_hour": 1500,
+                    "area": 40,
+                    "capacity": 4,
+                    "metro": "Сокол",
+                    "address": "ул. Рейтинговая, 1",
+                },
+            )
+            assert r_room.status_code == 201
+            temp_room_id = r_room.json()["id"]
+
+            r_reg = await client.post(
+                "/api/auth/register",
+                json={
+                    "email": f"owner_{ts}@space.ru",
+                    "password": "Password123",
+                    "full_name": "Владелец Чека",
+                    "phone": "+79991112233",
+                },
+            )
+            assert r_reg.status_code == 201
+            temp_user_id = r_reg.json()["user"]["id"]
+            owner_token = r_reg.json()["access_token"]
+            owner_headers = {"Authorization": f"Bearer {owner_token}"}
+
+            async with async_session_maker() as session:
+                b = Booking(
+                    user_id=temp_user_id,
+                    room_id=temp_room_id,
+                    booking_number=f"RCE-{ts}",
+                    start_time=now - timedelta(days=2, hours=2),
+                    end_time=now - timedelta(days=2),
+                    status=BookingStatus.COMPLETED,
+                    total_price=3000,
+                )
+                session.add(b)
+                await session.flush()
+                session.add(Payment(
+                    payment_number=f"PAY-RCE-{ts}",
+                    booking_id=b.id,
+                    amount=3000,
+                    status=PaymentStatus.PAID,
+                    payment_method=PaymentMethod.CARD,
+                    paid_at=now - timedelta(days=2, hours=3),
+                ))
+                await session.commit()
+                temp_booking_id = b.id
+
+            # 1. Админ открывает чек клиента -> email должен принадлежать клиенту, а не админу
+            r_rec = await client.get(f"/api/bookings/{temp_booking_id}/receipt", headers=admin_headers)
+            assert r_rec.status_code == 200
+            assert r_rec.json()["customer"]["email"] == f"owner_{ts}@space.ru"
+
+            # 2. Клиент оставляет отзыв -> рейтинг зала становится 4.0 (reviews_count=1)
+            r_rev = await client.post(
+                f"/api/rooms/{temp_room_id}/reviews",
+                headers=owner_headers,
+                json={"booking_id": temp_booking_id, "rating": 4, "text": "Отличная площадка для теста"},
+            )
+            assert r_rev.status_code == 201
+
+            r_room_before = await client.get(f"/api/rooms/{temp_room_id}")
+            assert r_room_before.json()["reviews_count"] == 1
+            assert r_room_before.json()["rating"] == 4.0
+
+            # 3. Удаляем пользователя -> отзыв каскадно удаляется, рейтинг зала пересчитывается обратно в 0.0 / 0
+            r_del_u = await client.delete(f"/api/admin/users/{temp_user_id}", headers=admin_headers)
+            assert r_del_u.status_code == 200
+            temp_user_id = None
+            temp_booking_id = None
+
+            r_room_after = await client.get(f"/api/rooms/{temp_room_id}")
+            assert r_room_after.json()["reviews_count"] == 0
+            assert r_room_after.json()["rating"] == 0.0
+    finally:
+        async with async_session_maker() as session:
+            if temp_booking_id:
+                b = await session.get(Booking, temp_booking_id)
+                if b:
+                    await session.delete(b)
+            if temp_user_id:
+                u = await session.get(User, temp_user_id)
+                if u:
+                    await session.delete(u)
+            if temp_room_id:
+                r = await session.get(Room, temp_room_id)
+                if r:
+                    await session.delete(r)
+            await session.commit()
