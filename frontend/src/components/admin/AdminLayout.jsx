@@ -7,6 +7,10 @@ const NAV = [
   { to: '/admin', label: 'Сводка', icon: GridIcon, end: true },
   { to: '/admin/bookings', label: 'Бронирования', icon: TicketIcon },
   { to: '/admin/rooms', label: 'Площадки', icon: BuildingIcon },
+  { to: '/admin/users', label: 'Пользователи', icon: GridIcon },
+  { to: '/admin/promo-codes', label: 'Промокоды', icon: GridIcon },
+  { to: '/admin/blog/posts', label: 'Блог', icon: GridIcon },
+  { to: '/admin/contact-messages', label: 'Обращения', icon: GridIcon },
   { to: '/admin/services', label: 'Услуги', icon: ReceiptIcon },
 ]
 

@@ -5,6 +5,8 @@ import Bookings from './pages/admin/Bookings.jsx'
 import Dashboard from './pages/admin/Dashboard.jsx'
 import Rooms from './pages/admin/Rooms.jsx'
 import Services from './pages/admin/Services.jsx'
+import Entities from './pages/admin/Entities.jsx'
+import Messages from './pages/admin/Messages.jsx'
 import AccountLayout from './components/account/AccountLayout.jsx'
 import RequireAuth from './components/RequireAuth.jsx'
 import Favorites from './pages/account/Favorites.jsx'
@@ -81,8 +83,12 @@ export default function App() {
       >
         <Route index element={<Dashboard />} />
         <Route path="bookings" element={<Bookings />} />
-        <Route path="rooms" element={<Rooms />} />
-        <Route path="services" element={<Services />} />
+        <Route path="rooms" element={<Rooms/>} />
+        <Route path="services" element={<Services/>} />
+        <Route path="users" element={<Entities key="users" resource="users"/>} />
+        <Route path="promo-codes" element={<Entities key="promo-codes" resource="promo-codes"/>} />
+        <Route path="blog/posts" element={<Entities key="blog/posts" resource="blog/posts"/>} />
+        <Route path="contact-messages" element={<Messages/>}/>
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>
