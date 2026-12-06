@@ -43,6 +43,16 @@ from services.booking_service import (
     generate_booking_number, generate_payment_number,
     sync_completed_bookings, refresh_bookings_lifecycle
 )
+from services.room_service import (
+    TIME_OF_DAY_RANGES,
+    schedule_bounds as _schedule_bounds,
+    paginate as _paginate,
+    calculate_slots,
+    apply_room_filters as _apply_room_filters,
+    recalc_room_rating,
+    ensure_studio_exists as _ensure_studio_exists,
+    ensure_no_future_active_bookings_for_room as _ensure_no_future_active_bookings_for_room,
+)
 from auth import (
     hash_password, verify_password,
     create_access_token, get_current_user, get_current_admin,
@@ -90,63 +100,6 @@ async def check_db():
         )
         tables = [row[0] for row in result.fetchall()]
         return {"status": "connected", "tables": tables}
-
-# --- Вспомогательная функция расчета слотов ---
-
-TIME_OF_DAY_RANGES = {
-    "morning": (0, 12),
-    "day": (12, 17),
-    "evening": (17, 24),
-}
-
-
-def _schedule_bounds(target_date: date, open_time: time, close_time: time) -> tuple[datetime, datetime]:
-    """Границы рабочего дня; close_time=00:00 при открытии > 00:00 означает полночь следующего дня (24:00)."""
-    open_dt = datetime.combine(target_date, open_time)
-    close_dt = datetime.combine(target_date, close_time)
-    if close_time == time(0, 0) and open_time > time(0, 0):
-        close_dt += timedelta(days=1)
-    return open_dt, close_dt
-
-
-def _paginate(items: list, offset: int, limit: Optional[int]) -> list:
-    if limit is not None:
-        return items[offset:offset + limit]
-    if offset:
-        return items[offset:]
-    return items
-
-
-def calculate_slots(
-    schedule: Schedule,
-    bookings: List[Booking],
-    target_date: date
-) -> List[SlotResponse]:
-    slots = []
-    open_dt, close_dt = _schedule_bounds(target_date, schedule.open_time, schedule.close_time)
-    slot_start = open_dt
-    now = datetime.now()
-
-    while slot_start + timedelta(hours=1) <= close_dt:
-        slot_end = slot_start + timedelta(hours=1)
-
-        is_booked = any(
-            b.status != BookingStatus.CANCELLED and
-            b.start_time < slot_end and
-            b.end_time > slot_start
-            for b in bookings
-        )
-        is_past = slot_start < now
-        is_available = (not is_booked) and (not is_past)
-
-        slots.append(SlotResponse(
-            time=slot_start.strftime("%H:%M"),
-            is_available=is_available
-        ))
-
-        slot_start = slot_end
-
-    return slots
 
 # --- 2. Аутентификация и пользователи (Auth) ---
 
@@ -306,89 +259,6 @@ async def delete_me(
     return {"status": "deleted", "id": deleted_id}
 
 # --- 3. Каталог залов и расписание (Rooms & Slots) ---
-
-ROOM_FEATURE_KEYWORDS = {
-    "cyclorama": ["циклорам"],
-    "daylight": ["дневн", "окна"],
-    "makeup": ["грим"],
-    "flash": ["импульс", "profoto", "godox"],
-    "parking": ["парков"],
-    "pets": ["животн"],
-}
-
-
-def _apply_room_filters(
-    query,
-    category: Optional[str] = None,
-    search: Optional[str] = None,
-    min_price: Optional[int] = None,
-    max_price: Optional[int] = None,
-    capacity: Optional[int] = None,
-    min_area: Optional[int] = None,
-    max_area: Optional[int] = None,
-    area_range: Optional[List[str]] = None,
-    features: Optional[List[str]] = None,
-    sort: Optional[str] = None,
-):
-    if category and category != "Все":
-        query = query.where(Room.category.ilike(f"%{category}%"))
-
-    if search and search.strip():
-        search_term = f"%{search.strip()}%"
-        query = query.where(
-            or_(
-                Room.name.ilike(search_term),
-                Room.description.ilike(search_term),
-                Room.metro.ilike(search_term),
-                Room.address.ilike(search_term),
-            )
-        )
-
-    if min_price is not None:
-        query = query.where(Room.price_per_hour >= min_price)
-    if max_price is not None:
-        query = query.where(Room.price_per_hour <= max_price)
-    if capacity is not None:
-        query = query.where(Room.capacity >= capacity)
-    if min_area is not None:
-        query = query.where(Room.area >= min_area)
-    if max_area is not None:
-        query = query.where(Room.area <= max_area)
-
-    if area_range:
-        area_tokens = [t.strip().lower() for item in area_range for t in item.split(",") if t.strip()]
-        area_conds = []
-        for token in area_tokens:
-            if token == "s":
-                area_conds.append(Room.area < 50)
-            elif token == "m":
-                area_conds.append(and_(Room.area >= 50, Room.area <= 100))
-            elif token == "l":
-                area_conds.append(Room.area > 100)
-        if area_conds:
-            query = query.where(or_(*area_conds))
-
-    if features:
-        feature_tokens = [t.strip().lower() for item in features for t in item.split(",") if t.strip()]
-        for feat in feature_tokens:
-            keywords = ROOM_FEATURE_KEYWORDS.get(feat, [feat])
-            kw_conds = []
-            for kw in keywords:
-                pattern = f"%{kw}%"
-                kw_conds.append(Room.description.ilike(pattern))
-                kw_conds.append(Room.amenities.any(RoomAmenity.name.ilike(pattern)))
-            query = query.where(or_(*kw_conds))
-
-    if sort == "cheap":
-        query = query.order_by(Room.price_per_hour.asc(), Room.id.asc())
-    elif sort == "expensive":
-        query = query.order_by(Room.price_per_hour.desc(), Room.id.asc())
-    elif sort == "rating":
-        query = query.order_by(Room.rating.desc(), Room.reviews_count.desc(), Room.id.asc())
-    else:
-        query = query.order_by(Room.id.asc())
-
-    return query
 
 
 @app.get("/api/rooms", response_model=List[RoomResponse], tags=["Rooms"])
@@ -576,26 +446,6 @@ async def get_available_slots(
     )
 
 # --- 3.1. Отзывы и рейтинги (Reviews) ---
-
-async def recalc_room_rating(db: AsyncSession, room_id: int):
-    """
-    Пересчет рейтинга зала на основе отзывов:
-    rating = round(avg(reviews.rating), 1), reviews_count = count(reviews).
-    Если отзывов нет: rating = 0.0, reviews_count = 0.
-    """
-    query = select(
-        func.count(Review.id),
-        func.avg(Review.rating)
-    ).where(Review.room_id == room_id)
-    res = await db.execute(query)
-    count, avg_rating = res.one()
-
-    room_res = await db.execute(select(Room).where(Room.id == room_id))
-    room = room_res.scalar_one_or_none()
-    if room:
-        room.reviews_count = count or 0
-        room.rating = round(float(avg_rating), 1) if avg_rating is not None else 0.0
-        await db.commit()
 
 @app.post(
     "/api/rooms/{room_id}/reviews",
@@ -1995,16 +1845,6 @@ async def admin_confirm_payment(
 
 # --- 9.1. Admin CRUD: Площадки (Rooms) ---
 
-async def _ensure_studio_exists(db: AsyncSession, studio_id: Optional[int]) -> None:
-    if studio_id is None:
-        return
-    exists = (await db.execute(select(Studio.id).where(Studio.id == studio_id))).scalar_one_or_none()
-    if exists is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Студия с ID {studio_id} не найдена"
-        )
-
 
 @app.get("/api/admin/studios", tags=["Admin"])
 async def admin_list_studios(
@@ -2101,31 +1941,6 @@ async def admin_create_room(
         select(Room).options(selectinload(Room.amenities)).where(Room.id == new_room.id)
     )
     return res.scalar_one()
-
-
-async def _ensure_no_future_active_bookings_for_room(
-    db: AsyncSession,
-    room_id: int,
-    action_label: str,
-) -> None:
-    await refresh_bookings_lifecycle(db)
-    active = (
-        await db.execute(
-            select(Booking)
-            .where(
-                Booking.room_id == room_id,
-                Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
-                Booking.end_time > datetime.now(),
-            )
-            .order_by(Booking.start_time.asc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if active:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Нельзя {action_label} площадку: есть активная будущая бронь #{active.booking_number}",
-        )
 
 
 @app.patch("/api/admin/rooms/{room_id}", response_model=RoomResponse, tags=["Admin"])
