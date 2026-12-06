@@ -180,6 +180,13 @@ class Booking(Base):
         except Exception:
             return False
 
+    @property
+    def is_paid(self) -> bool:
+        try:
+            return any(p.status == PaymentStatus.PAID for p in self.payments)
+        except Exception:
+            return False
+
 # 4. Связующая таблица брони и платных услуг (3НФ)
 class BookingService(Base):
     __tablename__ = "booking_services"

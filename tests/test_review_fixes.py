@@ -2,11 +2,15 @@ from datetime import datetime, timedelta
 import pytest
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from main import app
 from auth import create_access_token, hash_password
 from database import async_session_maker, init_db
-from models import User, Room, Booking, BookingStatus, UserRole, PromoCode, Service, ServiceCategory, Schedule, Review
+from models import (
+    User, Room, Booking, BookingStatus, UserRole, PromoCode, Service,
+    ServiceCategory, Schedule, Review, Payment, PaymentStatus, PaymentMethod
+)
 from services.pricing_service import calculate_pricing_breakdown
 from main import calculate_slots
 
@@ -24,7 +28,7 @@ async def test_completed_status_and_revenue_only_completed():
         now = datetime.now()
         ts = int(now.timestamp() * 1000)
 
-        # 1. Прошедшая подтвержденная бронь -> должна стать COMPLETED и войти в выручку
+        # 1. Прошедшая оплаченная подтвержденная бронь -> должна стать COMPLETED и войти в выручку
         b_past_confirmed = Booking(
             user_id=admin.id,
             room_id=room.id,
@@ -33,6 +37,16 @@ async def test_completed_status_and_revenue_only_completed():
             end_time=now - timedelta(days=3),
             status=BookingStatus.CONFIRMED,
             total_price=10000,
+        )
+        # 1б. Прошедшая, но НЕоплаченная бронь -> станет COMPLETED, но НЕ должна попасть в выручку
+        b_past_unpaid = Booking(
+            user_id=admin.id,
+            room_id=room.id,
+            booking_number=f"UNP-{ts}",
+            start_time=now - timedelta(days=6, hours=2),
+            end_time=now - timedelta(days=6),
+            status=BookingStatus.CONFIRMED,
+            total_price=7777,
         )
         # 2. Будущая подтвержденная бронь -> остается CONFIRMED и НЕ входит в выручку
         b_future_confirmed = Booking(
@@ -54,15 +68,24 @@ async def test_completed_status_and_revenue_only_completed():
             status=BookingStatus.PENDING,
             total_price=5000,
         )
-        session.add_all([b_past_confirmed, b_future_confirmed, b_past_pending])
+        session.add_all([b_past_confirmed, b_past_unpaid, b_future_confirmed, b_past_pending])
+        await session.flush()
+        session.add(Payment(
+            payment_number=f"PAY-CMP-{ts}",
+            booking_id=b_past_confirmed.id,
+            amount=10000,
+            status=PaymentStatus.PAID,
+            payment_method=PaymentMethod.CARD,
+            paid_at=now - timedelta(days=3, hours=3),
+        ))
         await session.commit()
-        past_id, future_id, pending_id = b_past_confirmed.id, b_future_confirmed.id, b_past_pending.id
+        past_id, unpaid_id, future_id, pending_id = b_past_confirmed.id, b_past_unpaid.id, b_future_confirmed.id, b_past_pending.id
 
-        # Считаем ожидаемую выручку по уже существующим COMPLETED записям + новая
+        # Считаем ожидаемую выручку по уже существующим оплаченным COMPLETED записям + новая
         existing_completed_res = await session.execute(
-            select(Booking).where(Booking.status == BookingStatus.COMPLETED)
+            select(Booking).options(selectinload(Booking.payments)).where(Booking.status == BookingStatus.COMPLETED)
         )
-        existing_rev = sum(b.total_price for b in existing_completed_res.scalars().all())
+        existing_rev = sum(b.total_price for b in existing_completed_res.scalars().all() if b.is_paid)
         expected_revenue = existing_rev + 10000
 
     token = create_access_token(data={"sub": str(admin.id), "email": admin.email, "role": "admin"})
@@ -80,12 +103,14 @@ async def test_completed_status_and_revenue_only_completed():
             assert bookings_res.status_code == 200
             by_id = {b["id"]: b for b in bookings_res.json()}
             assert by_id[past_id]["status"] == "completed"
+            assert by_id[past_id]["is_paid"] is True
+            assert by_id[unpaid_id]["is_paid"] is False
             assert by_id[future_id]["status"] == "confirmed"
             assert by_id[pending_id]["status"] == "pending"
     finally:
         # Очистка тестовых записей
         async with async_session_maker() as session:
-            for bid in (past_id, future_id, pending_id):
+            for bid in (past_id, unpaid_id, future_id, pending_id):
                 obj = await session.get(Booking, bid)
                 if obj:
                     await session.delete(obj)
@@ -1028,3 +1053,100 @@ async def test_user_cascade_delete_studio_check_and_whitespace_rejection():
                 if u:
                     await session.delete(u)
                 await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_cash_payment_confirm_and_stale_pending_expiration():
+    await init_db()
+    async with async_session_maker() as session:
+        admin_res = await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))
+        admin = admin_res.scalar_one()
+        client_res = await session.execute(select(User).where(User.role == UserRole.CLIENT).limit(1))
+        client_user = client_res.scalar_one()
+        room_res = await session.execute(select(Room).where(Room.is_active == True).limit(1))
+        room = room_res.scalar_one()
+
+        ts = int(datetime.now().timestamp() * 1000)
+        # Просроченная неоплаченная онлайн-бронь (created_at > 20 мин назад)
+        stale_booking = Booking(
+            user_id=client_user.id,
+            room_id=room.id,
+            booking_number=f"STL-{ts}",
+            start_time=datetime.now() + timedelta(days=32, hours=1),
+            end_time=datetime.now() + timedelta(days=32, hours=3),
+            status=BookingStatus.PENDING,
+            total_price=4000,
+            created_at=datetime.utcnow() - timedelta(minutes=25),
+        )
+        session.add(stale_booking)
+        await session.flush()
+        session.add(Payment(
+            payment_number=f"PAY-STL-{ts}",
+            booking_id=stale_booking.id,
+            amount=4000,
+            status=PaymentStatus.PENDING,
+            payment_method=PaymentMethod.CARD,
+        ))
+        await session.commit()
+        stale_id = stale_booking.id
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    client_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(client_user.id), 'email': client_user.email, 'role': 'client'})}"
+    }
+    future_day = (datetime.now() + timedelta(days=33)).strftime("%Y-%m-%d")
+    cash_booking_id = None
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Просроченная pending-бронь автоматически отменяется при обращении
+            r_list = await client.get("/api/bookings/my", headers=client_headers, params={"tab": "cancelled"})
+            assert r_list.status_code == 200
+            stale_row = next((b for b in r_list.json() if b["id"] == stale_id), None)
+            assert stale_row is not None
+            assert stale_row["status"] == "cancelled"
+            assert "15 минут" in (stale_row["cancellation_reason"] or "")
+
+            # 2. Оплата "наличными" подтверждает бронь, но НЕ помечает её оплаченной (is_paid=False)
+            r_cash_b = await client.post(
+                "/api/bookings",
+                headers=client_headers,
+                json={
+                    "room_id": room.id,
+                    "start_time": f"{future_day}T14:00:00",
+                    "end_time": f"{future_day}T16:00:00",
+                },
+            )
+            assert r_cash_b.status_code == 201
+            cash_booking_id = r_cash_b.json()["id"]
+
+            r_pay_cash = await client.post(
+                f"/api/bookings/{cash_booking_id}/pay?payment_method=cash",
+                headers=client_headers,
+            )
+            assert r_pay_cash.status_code == 200
+            assert r_pay_cash.json()["is_paid"] is False
+            assert r_pay_cash.json()["payment"]["status"] == "pending"
+
+            # Чек показывает неоплачено, предпросмотр возврата -> 0
+            r_prev = await client.get(f"/api/bookings/{cash_booking_id}/refund-preview", headers=client_headers)
+            assert r_prev.json()["is_paid"] is False
+            assert r_prev.json()["refund_amount"] == 0
+
+            # 3. Админ фиксирует фактическое получение наличных через confirm-payment
+            r_confirm = await client.post(
+                f"/api/admin/bookings/{cash_booking_id}/confirm-payment",
+                headers=admin_headers,
+            )
+            assert r_confirm.status_code == 200
+            assert r_confirm.json()["is_paid"] is True
+    finally:
+        async with async_session_maker() as session:
+            for bid in (stale_id, cash_booking_id):
+                if bid:
+                    b = await session.get(Booking, bid)
+                    if b:
+                        await session.delete(b)
+            await session.commit()

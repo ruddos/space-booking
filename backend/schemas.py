@@ -174,6 +174,7 @@ class BookingResponse(BaseModel):
     created_at: datetime
     room: Optional[RoomResponse] = None
     has_review: bool = False
+    is_paid: bool = False
     
     model_config = ConfigDict(from_attributes=True)
 
