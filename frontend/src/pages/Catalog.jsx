@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import Breadcrumbs from '../components/Breadcrumbs.jsx'
+import FilterChips from '../components/catalog/FilterChips.jsx'
 import Filters, { PRICE_MAX, PRICE_MIN } from '../components/catalog/Filters.jsx'
 import MapView from '../components/catalog/MapView.jsx'
 import { ChevronDownIcon, FilterIcon } from '../components/Icons.jsx'
@@ -238,26 +239,7 @@ export default function Catalog() {
           </aside>
 
           <section id="results" className="min-w-0 scroll-mt-4">
-            {chips.length > 0 && (
-              <div className="mb-5 flex flex-wrap gap-2">
-                {chips.map((c) => (
-                  <span
-                    key={c.label}
-                    className="flex h-[47px] items-center gap-2 rounded-[23px] border border-line bg-white pr-2.5 pl-4 text-[14px] font-semibold"
-                  >
-                    {c.label}
-                    <button
-                      type="button"
-                      onClick={c.remove}
-                      aria-label={`Убрать фильтр ${c.label}`}
-                      className="grid size-[27px] place-items-center rounded-full bg-[#f0f0f4] hover:bg-line"
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+            <FilterChips chips={chips} />
 
             {error && <div role="alert" className="rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">
               {error} <button type="button" disabled={loading} onClick={() => setRevision(n => n + 1)} className="ml-2 underline">Повторить</button>
