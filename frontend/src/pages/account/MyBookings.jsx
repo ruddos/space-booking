@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useLocation, Link } from 'react-router-dom'
+import { useLocation, useOutletContext, Link } from 'react-router-dom'
 import { Fragment } from 'react'
 import PaymentButton from '../../components/payments/PaymentButton.jsx'
 import { paymentLabel } from '../../utils/payments.js'
@@ -26,14 +26,15 @@ const danger = `${btn} border border-line bg-white text-danger hover:bg-danger-l
 function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
   const future = new Date(b.end_time) > new Date()
   const status = CLIENT_STATUS[b.status]
-  const room = b.room
+  const room = b.room || {}
+  const RoomLink = room.is_active ? Link : 'div'
   const paymentText = paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status)
 
   return (
     <article className="flex flex-col gap-5 rounded-[22px] border border-line bg-white p-5 sm:flex-row sm:items-center">
-      <Link to={`/rooms/${room.id}`} className="shrink-0">
+      <RoomLink {...(room.is_active ? { to: `/rooms/${room.id}` } : {})} className="shrink-0">
         <img src={room.image_url} alt="" className="h-40 w-full rounded-2xl object-cover sm:h-32 sm:w-44" />
-      </Link>
+      </RoomLink>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2.5">
           <h3 className="text-[20px] font-extrabold">
@@ -69,7 +70,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
             Отменить
           </button>
         )}
-        {tab !== 'upcoming' && (
+        {tab !== 'upcoming' && room.is_active && (
           <Link to={`/rooms/${room.id}`} className={light}>
             Забронировать снова
           </Link>
@@ -81,6 +82,7 @@ function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
 
 export default function MyBookings() {
   const location = useLocation()
+  const { refreshUnread } = useOutletContext()
   const [error, setError] = useState('')
   const [tab, setTab] = useState('upcoming')
   const [busyId, setBusyId] = useState(null)
@@ -107,6 +109,7 @@ export default function MyBookings() {
       if (reason === null) return
       if (reason.trim().length < 3 || reason.trim().length > 500) {setError('Причина должна содержать от 3 до 500 символов'); return}
       await api(`/bookings/${b.id}/cancel`, { method: 'PATCH', body: {reason: reason.trim()} })
+      refreshUnread()
       setNotice('Бронь отменена')
       reload()
     } catch (e) {
@@ -132,7 +135,7 @@ export default function MyBookings() {
           <button
             key={key}
             type="button"
-            onClick={() => setTab(key)}
+            onClick={() => { setTab(key); setStatus(''); setReviewId(null) }}
             className={`h-11 rounded-[22px] border px-[19px] text-[15px] font-bold transition-colors ${
               tab === key ? 'border-ink bg-ink text-white' : 'border-line bg-white hover:bg-bg'
             }`}
