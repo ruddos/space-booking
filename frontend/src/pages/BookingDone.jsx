@@ -57,9 +57,9 @@ export default function BookingDone() {
           <span className="mx-auto grid size-20 place-items-center rounded-full bg-success-light text-success">
             <CheckCircleIcon size={40} />
           </span>
-          <h1 className="h2 mt-4">Бронь подтверждена</h1>
+          <h1 className="h2 mt-4">{({pending:'Бронь ожидает оплаты',cancelled:'Бронь отменена',completed:'Бронь завершена',confirmed:'Бронь подтверждена'})[booking?.status] || 'Загрузка брони…'}</h1>
           <p className="mt-4 text-[17px] leading-relaxed text-muted">
-            Подтверждение и чек сохранены в личном кабинете. Номер брони —{' '}
+            Детали бронирования сохранены в личном кабинете. Номер брони —{' '}
             <b className="text-ink">{booking?.booking_number || '…'}</b>
           </p>
         </div>

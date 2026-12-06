@@ -6,6 +6,8 @@ import { hoursLabel } from './TimePicker.jsx'
 const METHODS = [
   ['card', 'Банковская карта'],
   ['sbp', 'СБП'],
+  ['invoice', 'Счёт'],
+  ['cash', 'Наличные'],
 ]
 
 function Row({ label, value, accent }) {
@@ -26,6 +28,7 @@ export default function Summary({
   services,
   promo,
   onPromo,
+  pricingError,
   method,
   onMethod,
   sending,
@@ -123,8 +126,9 @@ export default function Summary({
           </>
         )}
       </div>
+      {pricingError && <p role="alert" className="mt-2 text-sm text-danger">{pricingError}</p>}
       {promoMsg && !promo && <p className="mt-2 text-[13px] font-semibold text-danger">{promoMsg.text}</p>}
-      {promoMsg && promo && <p className="mt-2 text-[13px] font-semibold text-success">{promoMsg.text}</p>}
+      {!pricingError && promoMsg && promo && <p className="mt-2 text-[13px] font-semibold text-success">{promoMsg.text}</p>}
 
       <div className="mt-4 flex items-center justify-between border-t border-line-soft pt-4">
         <span className="text-[17px] font-bold">К оплате</span>

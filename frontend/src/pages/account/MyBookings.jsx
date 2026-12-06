@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { useLocation, Link } from 'react-router-dom'
 import { Fragment } from 'react'
 import ReviewForm from '../../components/account/ReviewForm.jsx'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { api } from '../../utils/api.js'
-import { CLIENT_STATUS, bookingTab, refundInfo } from '../../utils/bookings.js'
+import { CLIENT_STATUS } from '../../utils/bookings.js'
 import { formatPrice, formatSlot } from '../../utils/format.js'
 import { categorySingular, routeUrl } from '../../utils/rooms.js'
+import { useApiList } from '../../utils/useApiList.js'
 import { useFavorites } from '../../utils/useFavorites.js'
 
 const TABS = [
@@ -20,8 +21,8 @@ const dark = `${btn} bg-ink text-white hover:bg-[#2a2a36]`
 const light = `${btn} border border-line bg-white hover:bg-bg`
 const danger = `${btn} border border-line bg-white text-danger hover:bg-danger-light`
 
-function BookingItem({ b, busy, onCancel, onPay, onReview }) {
-  const tab = bookingTab(b)
+function BookingItem({ b, tab, busy, onCancel, onPay, onReview }) {
+  const future = new Date(b.end_time) > new Date()
   const status = CLIENT_STATUS[b.status]
   const room = b.room
 
@@ -39,15 +40,16 @@ function BookingItem({ b, busy, onCancel, onPay, onReview }) {
         </div>
         <p className="mt-2 text-[16px] font-bold">{formatSlot(b.start_time, b.end_time)}</p>
         <p className="mt-1 text-[14px] text-muted">
-          {room.address.replace('Ростов-на-Дону, ', '')} · {formatPrice(b.total_price)} · № {b.booking_number}
+          {room.address?.replace('Ростов-на-Дону, ', '')} · {formatPrice(b.total_price)} · № {b.booking_number}
         </p>
+        {b.cancellation_reason && <p className="text-sm text-muted">Причина отмены: {b.cancellation_reason}</p>}
       </div>
       <div className="flex flex-wrap gap-2">
-        {tab === 'past' && b.status === 'confirmed' && !b.has_review && (
+        {tab === 'past' && ['confirmed','completed'].includes(b.status) && !b.has_review && (
           <button type="button" onClick={() => onReview(b.id)} className={dark}>Оставить отзыв</button>
         )}
         {b.has_review && <span className="self-center text-[14px] font-bold text-success">Отзыв опубликован</span>}
-        {tab === 'upcoming' && b.status === 'pending' && (
+        {tab === 'upcoming' && future && b.status === 'pending' && (
           <button type="button" disabled={busy} onClick={() => onPay(b)} className={dark}>
             Оплатить
           </button>
@@ -57,12 +59,10 @@ function BookingItem({ b, busy, onCancel, onPay, onReview }) {
             Маршрут
           </a>
         )}
-        {b.status !== 'cancelled' && (
-          <Link to={`/account/receipt/${b.id}`} className={light}>
-            Чек
-          </Link>
-        )}
-        {tab === 'upcoming' && (
+        <Link to={`/account/receipt/${b.id}`} className={light}>
+          Чек
+        </Link>
+        {tab === 'upcoming' && future && ['pending','confirmed'].includes(b.status) && (
           <button type="button" disabled={busy} onClick={() => onCancel(b)} className={danger}>
             Отменить
           </button>
@@ -78,47 +78,35 @@ function BookingItem({ b, busy, onCancel, onPay, onReview }) {
 }
 
 export default function MyBookings() {
-  const [bookings, setBookings] = useState([])
-  const [loading, setLoading] = useState(true)
+  const location = useLocation()
   const [error, setError] = useState('')
   const [tab, setTab] = useState('upcoming')
   const [busyId, setBusyId] = useState(null)
   const [reviewId, setReviewId] = useState(null)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState(location.state?.notice || '')
   const [favRooms, setFavRooms] = useState([])
   const { favorites } = useFavorites()
 
-  function load() {
-    return api('/bookings/my')
-      .then(setBookings)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false))
-  }
-
-  useEffect(() => {
-    load()
-  }, [])
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('')
+  const {items: list, loading, error: loadError, reload} = useApiList('/bookings/my', {tab, status, search})
 
   useEffect(() => {
     api('/favorites').then(setFavRooms).catch(() => setFavRooms([]))
   }, [favorites.length])
 
-  const grouped = useMemo(() => {
-    const g = { upcoming: [], past: [], cancelled: [] }
-    bookings.forEach((b) => g[bookingTab(b)].push(b))
-    // ближайшие сверху, прошедшие — от новых к старым
-    g.upcoming.sort((a, b) => a.start_time.localeCompare(b.start_time))
-    return g
-  }, [bookings])
-
   async function cancel(b) {
-    const { text } = refundInfo(b)
-    if (!window.confirm(`Отменить бронь ${b.booking_number}?\n${text}`)) return
     setBusyId(b.id)
     setError('')
     try {
-      const updated = await api(`/bookings/${b.id}/cancel`, { method: 'PATCH' })
-      setBookings((list) => list.map((x) => (x.id === b.id ? { ...x, ...updated } : x)))
+      const preview = await api(`/bookings/${b.id}/refund-preview`)
+      if (!preview.can_cancel) { setError(preview.reason_if_blocked || preview.description); return }
+      const reason = window.prompt(`${preview.description} Возврат: ${formatPrice(preview.refund_amount)}. Укажи причину отмены:`)
+      if (reason === null) return
+      if (reason.trim().length < 3 || reason.trim().length > 500) {setError('Причина должна содержать от 3 до 500 символов'); return}
+      await api(`/bookings/${b.id}/cancel`, { method: 'PATCH', body: {reason: reason.trim()} })
+      setNotice('Бронь отменена')
+      reload()
     } catch (e) {
       setError(e.message)
     } finally {
@@ -131,7 +119,7 @@ export default function MyBookings() {
     setError('')
     try {
       await api(`/bookings/${b.id}/pay`, { method: 'POST', params: { payment_method: 'card' } })
-      await load()
+      reload()
     } catch (e) {
       setError(e.message)
     } finally {
@@ -139,7 +127,7 @@ export default function MyBookings() {
     }
   }
 
-  const list = grouped[tab]
+
 
   return (
     <div>
@@ -162,21 +150,25 @@ export default function MyBookings() {
               tab === key ? 'border-ink bg-ink text-white' : 'border-line bg-white hover:bg-bg'
             }`}
           >
-            {label} <span className="opacity-70">{grouped[key].length}</span>
+            {label}
           </button>
         ))}
       </div>
 
-      {error && <p className="mt-4 rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">{error}</p>}
+      <div className="mt-4 flex flex-wrap gap-2">
+        <input aria-label="Поиск брони" placeholder="Номер брони или площадка" value={search} onChange={e => setSearch(e.target.value)} className="rounded-xl border border-line p-2"/>
+        <select aria-label="Статус" value={status} onChange={e => setStatus(e.target.value)} className="rounded-xl border border-line p-2"><option value="">Все статусы</option>{Object.entries(CLIENT_STATUS).map(([v,s]) => <option key={v} value={v}>{s.label}</option>)}</select>
+      </div>
+      {(error || loadError) && <p className="mt-4 rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">{error || loadError}</p>}
       {notice && <p role="status" className="mt-4 rounded-2xl bg-success-light p-4 text-success">{notice}</p>}
 
       <div className="mt-6 space-y-4">
         {loading && <div className="h-[170px] animate-pulse rounded-[22px] border border-line bg-white" />}
         {list.map((b) => (
           <Fragment key={b.id}>
-            <BookingItem b={b} busy={busyId === b.id} onCancel={cancel} onPay={pay} onReview={setReviewId} />
-            {reviewId === b.id && <ReviewForm booking={b} onClose={() => setReviewId(null)} onSaved={(id) => {
-              setBookings((list) => list.map((item) => item.id === id ? { ...item, has_review: true } : item))
+            <BookingItem b={b} tab={tab} busy={busyId === b.id} onCancel={cancel} onPay={pay} onReview={setReviewId} />
+            {reviewId === b.id && <ReviewForm booking={b} onClose={() => setReviewId(null)} onSaved={() => {
+              reload()
               setReviewId(null)
               setNotice('Спасибо! Отзыв опубликован, оценка площадки обновлена.')
             }} />}

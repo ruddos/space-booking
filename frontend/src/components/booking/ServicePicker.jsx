@@ -1,9 +1,7 @@
 import { formatPrice } from '../../utils/format.js'
 import { CheckIcon } from '../Icons.jsx'
 
-export default function ServicePicker({ services, value, onChange }) {
-  const toggle = (id) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id])
-
+export default function ServicePicker({ services, value, onToggle }) {
   return (
     <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
       {services.map((s) => {
@@ -15,7 +13,7 @@ export default function ServicePicker({ services, value, onChange }) {
               on ? 'border-accent bg-[#f7f6ff]' : 'border-line bg-white hover:border-[#c9c9d6]'
             }`}
           >
-            <input type="checkbox" checked={on} onChange={() => toggle(s.id)} className="sr-only" />
+            <input type="checkbox" checked={on} onChange={() => onToggle(s)} className="sr-only" />
             <span
               className={`mt-0.5 grid size-[22px] shrink-0 place-items-center rounded-[7px] border ${
                 on ? 'border-accent bg-accent text-white' : 'border-[#c9c9d6] bg-white'

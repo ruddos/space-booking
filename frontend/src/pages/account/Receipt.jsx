@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { Logo } from '../../components/Icons.jsx'
 import { api } from '../../utils/api.js'
+import { CLIENT_STATUS } from '../../utils/bookings.js'
 import { formatPrice } from '../../utils/format.js'
 
 const METHOD = { card: 'Банковская карта', sbp: 'СБП', invoice: 'Счёт', cash: 'Наличные' }
@@ -18,11 +19,6 @@ export default function Receipt() {
 
   if (error) return <p className="p-10 text-center font-semibold text-danger">{error}</p>
   if (!r) return <p className="p-10 text-center text-muted">Загружаем чек…</p>
-
-  // бэк пишет аренду по базовой ставке, а в итог включает надбавку за выходные —
-  // показываем разницу отдельной строкой, чтобы чек сходился
-  const itemsSum = r.items.reduce((sum, it) => sum + it.total_price, 0)
-  const surcharge = r.total_amount - (itemsSum - r.discount_amount)
 
   const paidAt = r.payment.paid_at && new Date(r.payment.paid_at + 'Z').toLocaleString('ru-RU')
 
@@ -50,8 +46,8 @@ export default function Receipt() {
           </div>
         </div>
 
-        <h1 className="mt-8 text-[26px] font-extrabold">Чек об оплате</h1>
-        <p className="mt-1 text-[15px] text-muted">Бронь № {r.booking_number}</p>
+        <h1 className="mt-8 text-[26px] font-extrabold">{r.payment.is_paid ? 'Чек об оплате' : 'Детали расчёта'}</h1>
+        <p className="mt-1 text-[15px] text-muted">Бронь № {r.booking_number} · {CLIENT_STATUS[r.status]?.label}</p>
 
         <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 text-[15px]">
           <div>
@@ -87,8 +83,8 @@ export default function Receipt() {
             </tr>
           </thead>
           <tbody>
-            {r.items.map((it) => (
-              <tr key={it.name} className="border-b border-line-soft">
+            {r.items.map((it, index) => (
+              <tr key={index} className="border-b border-line-soft">
                 <td className="py-3">
                   {it.name}
                   {it.quantity > 1 && (
@@ -100,18 +96,6 @@ export default function Receipt() {
                 <td className="py-3 text-right font-bold whitespace-nowrap">{formatPrice(it.total_price)}</td>
               </tr>
             ))}
-            {surcharge > 0 && (
-              <tr className="border-b border-line-soft">
-                <td className="py-3">Надбавка за выходной день</td>
-                <td className="py-3 text-right font-bold whitespace-nowrap">+{formatPrice(surcharge)}</td>
-              </tr>
-            )}
-            {r.discount_amount > 0 && (
-              <tr className="border-b border-line-soft text-success">
-                <td className="py-3">Скидки</td>
-                <td className="py-3 text-right font-bold whitespace-nowrap">−{formatPrice(r.discount_amount)}</td>
-              </tr>
-            )}
           </tbody>
         </table>
 
@@ -121,7 +105,8 @@ export default function Receipt() {
         </div>
 
         <div className="mt-6 rounded-2xl bg-bg p-4 text-[14px]">
-          {r.payment.is_paid ? (
+          {r.cancellation_reason && <p>Причина отмены: {r.cancellation_reason}</p>}
+          {r.payment.is_refunded ? <p className="font-bold">Оформлен возврат</p> : r.payment.is_paid ? (
             <>
               <div className="font-bold text-success">Оплачено · {METHOD[r.payment.payment_method] || r.payment.payment_method}</div>
               <div className="mt-1 text-muted">

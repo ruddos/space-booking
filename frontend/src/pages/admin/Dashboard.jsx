@@ -25,6 +25,7 @@ function Stat({ label, value, hint, tone = 'accent' }) {
 
 export default function Dashboard() {
   const [bookings, setBookings] = useState([])
+  const [stats, setStats] = useState(null)
   const [load, setLoad] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -33,7 +34,8 @@ export default function Dashboard() {
     setLoading(true)
     setError('')
     try {
-      const [list, rooms] = await Promise.all([api('/admin/bookings'), api('/rooms')])
+      const [list, rooms, totals] = await Promise.all([api('/admin/bookings', { params: { date_from: today() } }), api('/rooms'), api('/admin/stats')])
+      setStats(totals)
       setBookings(list)
       // загрузка залов на сегодня — по слотам, которые считает бэкенд
       const slots = await Promise.all(rooms.map((r) => api(`/rooms/${r.id}/available-slots`, { params: { date: today() } })))
@@ -59,9 +61,6 @@ export default function Dashboard() {
   }, [])
 
   const active = bookings.filter((b) => b.status !== 'cancelled')
-  const pending = bookings.filter((b) => b.status === 'pending')
-  const revenue = bookings.filter((b) => b.status === 'confirmed').reduce((sum, b) => sum + b.total_price, 0)
-  const todayCount = active.filter((b) => b.start_time.slice(0, 10) === today()).length
   const upcoming = active
     .filter((b) => new Date(b.end_time) > new Date())
     .sort((a, b) => a.start_time.localeCompare(b.start_time))
@@ -86,10 +85,10 @@ export default function Dashboard() {
       {error && <p className="mt-6 rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">{error}</p>}
 
       <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Активных броней" value={active.length} hint={`всего ${bookings.length}`} />
-        <Stat label="Ждут подтверждения" value={pending.length} hint={pending.length ? 'нужно проверить' : 'всё разобрано'} tone={pending.length ? 'warning' : 'success'} />
-        <Stat label="Выручка" value={formatPrice(revenue)} hint="подтверждённые" tone="success" />
-        <Stat label="Броней на сегодня" value={todayCount} />
+        <Stat label="Активных броней" value={stats?.active_bookings ?? '—'} hint={`всего ${stats?.total_bookings ?? '—'}`} />
+        <Stat label="Ждут оплаты" value={stats?.pending_bookings ?? '—'} hint={stats?.pending_bookings ? 'нужно проверить' : 'всё разобрано'} tone={stats?.pending_bookings ? 'warning' : 'success'} />
+        <Stat label="Выручка" value={stats ? formatPrice(stats.revenue) : '—'} hint="по завершённым броням" tone="success" />
+        <Stat label="Броней на сегодня" value={stats?.today_bookings ?? '—'} />
       </div>
 
       <div className="mt-6 grid gap-6 xl:grid-cols-[1fr_380px]">

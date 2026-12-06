@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useState } from 'react'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import StatusBadge from '../../components/admin/StatusBadge.jsx'
 import { SearchIcon } from '../../components/Icons.jsx'
+import { useApiList } from '../../utils/useApiList.js'
 import { api } from '../../utils/api.js'
 import { formatDate, formatPrice, formatSlot } from '../../utils/format.js'
 
@@ -9,6 +10,7 @@ const TABS = [
   { key: 'all', label: 'Все' },
   { key: 'pending', label: 'Ожидают' },
   { key: 'confirmed', label: 'Подтверждены' },
+  { key: 'completed', label: 'Завершены' },
   { key: 'cancelled', label: 'Отменены' },
 ]
 
@@ -27,45 +29,36 @@ function ActionButton({ tone = 'default', ...props }) {
   )
 }
 
+function History({id}) {
+  const {items,loading,error} = useApiList('/admin/bookings/'+id+'/logs')
+  if (loading || error) return <p>{error || 'Загрузка…'}</p>
+  return <ul>{items.length ? items.map(log => <li className="my-2 text-sm" key={log.id}><StatusBadge status={log.new_status}/> {log.comment} · {formatDate(log.created_at)}</li>) : <li>Записей нет</li>}</ul>
+}
+
 export default function Bookings() {
-  const [bookings, setBookings] = useState([])
-  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [tab, setTab] = useState('all')
   const [query, setQuery] = useState('')
   const [busyId, setBusyId] = useState(null)
 
-  useEffect(() => {
-    api('/admin/bookings')
-      .then(setBookings)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false))
-  }, [])
-
-  const counts = useMemo(() => {
-    const c = { all: bookings.length }
-    bookings.forEach((b) => (c[b.status] = (c[b.status] || 0) + 1))
-    return c
-  }, [bookings])
-
-  const visible = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return bookings.filter((b) => {
-      if (tab !== 'all' && b.status !== tab) return false
-      if (!q) return true
-      return [b.booking_number, b.contact_name, b.contact_phone, b.room?.name]
-        .filter(Boolean)
-        .some((v) => v.toLowerCase().includes(q))
-    })
-  }, [bookings, tab, query])
+  const [extra, setExtra] = useState({})
+  const [logId, setLogId] = useState(null)
+  const {items: visible, loading, error: loadError, reload} = useApiList('/admin/bookings', {status: tab === 'all' ? '' : tab, search: query, ...extra})
 
   async function changeStatus(booking, status) {
-    if (status === 'cancelled' && !window.confirm(`Отменить бронь ${booking.booking_number}?`)) return
+    let reason
+    if (status === 'cancelled') {
+      reason = window.prompt('Укажи причину отмены брони ' + booking.booking_number)
+      if (reason === null) return
+      reason = reason.trim()
+      if (reason.length < 3 || reason.length > 500) {setError('Причина должна содержать от 3 до 500 символов'); return}
+    }
     setBusyId(booking.id)
     setError('')
     try {
-      const updated = await api(`/admin/bookings/${booking.id}/status`, { method: 'PATCH', body: { status } })
-      setBookings((list) => list.map((b) => (b.id === updated.id ? updated : b)))
+      if (status === 'restore') await api(`/admin/bookings/${booking.id}/restore`, {method:'POST'})
+      else await api(`/admin/bookings/${booking.id}/status`, {method:'PATCH', body:{status,cancellation_reason:reason}})
+      reload()
     } catch (e) {
       setError(e.message)
     } finally {
@@ -87,7 +80,7 @@ export default function Bookings() {
               tab === t.key ? 'border-ink bg-ink text-white' : 'border-line bg-white hover:bg-bg'
             }`}
           >
-            {t.label} <span className="opacity-70">{counts[t.key] || 0}</span>
+            {t.label}
           </button>
         ))}
 
@@ -102,7 +95,8 @@ export default function Bookings() {
         </label>
       </div>
 
-      {error && <p className="mt-4 rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">{error}</p>}
+      <div className="my-3 flex flex-wrap gap-2">{[['room_id','Номер зала','number'],['user_id','Номер клиента','number'],['date_from','С даты','date'],['date_to','По дату','date']].map(([key,label,type]) => <label key={key} className="grid gap-1 text-sm">{label}<input type={type} min={type === 'number' ? 1 : undefined} value={extra[key] || ''} onChange={e => setExtra({...extra,[key]:e.target.value})} className="w-36 rounded-xl border border-line p-2"/></label>)}</div>
+      {(error || loadError) && <p className="mt-4 rounded-2xl bg-danger-light px-5 py-4 font-semibold text-danger">{error || loadError}</p>}
 
       <div className="mt-4 overflow-x-auto rounded-[22px] border border-line bg-white">
         <table className="w-full min-w-[880px] text-left text-[15px]">
@@ -149,23 +143,26 @@ export default function Bookings() {
                 </td>
                 <td className="px-3 py-4">
                   <StatusBadge status={b.status} />
+                  {b.cancellation_reason && <p>{b.cancellation_reason}</p>}
                 </td>
                 <td className="px-5 py-4">
                   <div className="flex flex-col items-stretch gap-2">
-                    {b.status === 'pending' && (
+                    {b.status === 'pending' && new Date(b.end_time) > new Date() && (
                       <ActionButton tone="primary" disabled={busyId === b.id} onClick={() => changeStatus(b, 'confirmed')}>
                         Подтвердить
                       </ActionButton>
                     )}
-                    {b.status !== 'cancelled' ? (
+                    {b.status !== 'completed' && new Date(b.end_time) > new Date() && (b.status !== 'cancelled' ? (
                       <ActionButton tone="danger" disabled={busyId === b.id} onClick={() => changeStatus(b, 'cancelled')}>
                         Отменить
                       </ActionButton>
                     ) : (
-                      <ActionButton disabled={busyId === b.id} onClick={() => changeStatus(b, 'pending')}>
+                      <ActionButton disabled={busyId === b.id} onClick={() => changeStatus(b, 'restore')}>
                         Вернуть
                       </ActionButton>
-                    )}
+                    ))}
+                    <ActionButton onClick={() => setLogId(logId === b.id ? null : b.id)}>История</ActionButton>
+                    {logId === b.id && <History id={b.id}/>}
                   </div>
                 </td>
               </tr>
@@ -175,7 +172,7 @@ export default function Bookings() {
 
         {loading && <p className="px-5 py-10 text-center text-muted">Загружаем брони…</p>}
         {!loading && visible.length === 0 && (
-          <p className="px-5 py-10 text-center text-muted">{bookings.length ? 'Ничего не найдено' : 'Броней пока нет'}</p>
+          <p className="px-5 py-10 text-center text-muted">Ничего не найдено</p>
         )}
       </div>
     </div>

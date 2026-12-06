@@ -11,13 +11,13 @@ export default function Payments() {
 
   useEffect(() => {
     api('/bookings/my')
-      .then((list) => setBookings(list.sort((a, b) => b.created_at.localeCompare(a.created_at))))
+      .then(setBookings)
       .catch(() => setBookings([]))
       .finally(() => setLoading(false))
   }, [])
 
-  const paid = bookings.filter((b) => b.status === 'confirmed').reduce((s, b) => s + b.total_price, 0)
-  const saved = bookings.filter((b) => b.status !== 'cancelled').reduce((s, b) => s + (b.discount_amount || 0), 0)
+  const paid = bookings.filter((b) => ['confirmed','completed'].includes(b.status)).reduce((s, b) => s + b.total_price, 0)
+  const saved = bookings.filter((b) => ['confirmed','completed'].includes(b.status)).reduce((s, b) => s + (b.discount_amount || 0), 0)
 
   return (
     <div>

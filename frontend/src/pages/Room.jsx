@@ -7,6 +7,7 @@ import BookingWidget from '../components/room/BookingWidget.jsx'
 import { api } from '../utils/api.js'
 import { formatDate, hhmm, initials, plural, weekdayIndex } from '../utils/format.js'
 import { CATEGORIES, categorySingular, mapUrl } from '../utils/rooms.js'
+import { useAuth } from '../utils/auth.jsx'
 import { useFavorites } from '../utils/useFavorites.js'
 
 function Card({ title, children, id, action }) {
@@ -34,6 +35,18 @@ const REVIEWS_SHOWN = 3
 
 export default function Room() {
   const { id } = useParams()
+  const { user, isAdmin } = useAuth()
+  const [reviewError,setReviewError] = useState('')
+  const [deleting,setDeleting] = useState(false)
+  async function deleteReview(reviewId) {
+    if (!window.confirm('Удалить отзыв? Оценка площадки будет пересчитана.')) return
+    setDeleting(true)
+    try {
+      await api((isAdmin ? '/admin/reviews/' : '/reviews/') + reviewId,{method:'DELETE'})
+      setRoom(await api('/rooms/' + id))
+      setReviewError('')
+    } catch (e) {setReviewError(e.message)} finally {setDeleting(false)}
+  }
   const [room, setRoom] = useState(null)
   const [error, setError] = useState('')
   const [allReviews, setAllReviews] = useState(false)
@@ -75,7 +88,7 @@ export default function Room() {
 
   const category = CATEGORIES.find((c) => c.value === room.category)
   const today = room.schedules.find((s) => s.day_of_week === weekdayIndex(new Date()))
-  const hours = room.schedules[0]
+
   const reviews = [...room.reviews].sort((a, b) => b.created_at.localeCompare(a.created_at))
   const isFav = favorites.includes(room.id)
 
@@ -145,7 +158,7 @@ export default function Room() {
           <div className="min-w-0 space-y-6">
             <Card title={category ? `О ${room.category === 'Залы' ? 'зале' : room.category === 'Коворкинги' ? 'коворкинге' : 'студии'}` : 'О площадке'}>
               <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                <Stat label="Площадь" value={`${room.area} м²`} />
+                <Stat label="Площадь" value={room.area ? `${room.area} м²` : 'Не указана'} />
                 <Stat label="Вместимость" value={`до ${room.capacity} чел.`} />
                 <Stat label="Тип" value={categorySingular(room.category)} />
                 <Stat label="Сегодня" value={today ? `${hhmm(today.open_time)}–${hhmm(today.close_time)}` : 'выходной'} />
@@ -173,9 +186,7 @@ export default function Room() {
                 {[
                   [
                     'Минимум 1 час',
-                    hours
-                      ? `Шаг бронирования — 1 час, работаем ${hhmm(hours.open_time)}–${hhmm(hours.close_time)}`
-                      : 'Шаг бронирования — 1 час',
+                    'Свободные часы на выбранную дату показаны в календаре',
                   ],
                   ['Бесплатная отмена', 'Не позднее чем за 24 часа до начала, за 6–24 часа вернём 50%'],
                   ['Сменная обувь', 'На циклораму — только в бахилах или носках'],
@@ -210,6 +221,7 @@ export default function Room() {
                 </span>
               }
             >
+              {reviewError && <p role="alert" className="text-danger">{reviewError}</p>}
               {reviews.length === 0 && <p className="text-muted">Отзывов пока нет — будь первым после брони.</p>}
               <p className="mb-4 text-[14px] text-muted">Оставить отзыв можно в разделе «Прошедшие» личного кабинета после посещения. <Link to="/account" className="font-bold text-accent">Мои бронирования</Link></p>
               <ul className="divide-y divide-line-soft">
@@ -228,6 +240,7 @@ export default function Room() {
                       </span>
                     </div>
                     <p className="mt-3 text-[15px] leading-relaxed text-[#2a2a36]">{r.text}</p>
+                    {(isAdmin || (user && user.id === r.user_id)) && <button className="mt-2 text-sm text-danger" disabled={deleting} onClick={() => deleteReview(r.id)}>Удалить отзыв</button>}
                   </li>
                 ))}
               </ul>

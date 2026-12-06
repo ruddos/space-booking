@@ -6,6 +6,8 @@ import { DayPicker, SlotPicker, freeRun } from '../components/booking/TimePicker
 import { PinIcon } from '../components/Icons.jsx'
 import PageLayout from '../components/PageLayout.jsx'
 import { api } from '../utils/api.js'
+import { useApiList } from '../utils/useApiList.js'
+import { minutes, clockTime } from '../utils/timeRange.js'
 import { useAuth } from '../utils/auth.jsx'
 import { formatPrice, isoDate } from '../utils/format.js'
 import { categorySingular } from '../utils/rooms.js'
@@ -22,9 +24,6 @@ function Section({ title, children }) {
   )
 }
 
-// "12:00" + 2 часа -> "14:00"
-const plusHours = (time, h) => `${String(parseInt(time, 10) + h).padStart(2, '0')}:00`
-
 export default function Booking() {
   const { roomId } = useParams()
   const [params] = useSearchParams()
@@ -32,7 +31,10 @@ export default function Booking() {
   const { user } = useAuth()
 
   const [room, setRoom] = useState(null)
-  const [services, setServices] = useState([])
+  const [selectedServices,setSelectedServices] = useState([])
+  const [serviceFilters,setServiceFilters] = useState({})
+  const serviceList = useApiList('/services',serviceFilters)
+  const serviceIds = useMemo(() => selectedServices.map(s => s.id),[selectedServices])
   const [date, setDate] = useState(params.get('date') || isoDate())
   const [slots, setSlots] = useState([])
   const [slotsLoading, setSlotsLoading] = useState(true)
@@ -41,10 +43,10 @@ export default function Booking() {
     const hours = Number(params.get('duration'))
     return Number.isInteger(hours) && hours >= 1 && hours <= 24 ? hours : 2
   })
-  const [serviceIds, setServiceIds] = useState([])
   const [promo, setPromo] = useState('')
   const [method, setMethod] = useState('card')
   const [contact, setContact] = useState({ name: user?.full_name || '', phone: user?.phone || '', comment: '' })
+  const [pricingError,setPricingError] = useState('')
   const [price, setPrice] = useState(null)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
@@ -52,7 +54,6 @@ export default function Booking() {
 
   useEffect(() => {
     api(`/rooms/${roomId}`).then(setRoom).catch((e) => setError(e.message))
-    api('/services').then(setServices).catch(() => setServices([]))
   }, [roomId])
 
   // свободные часы на выбранный день считает бэкенд
@@ -84,10 +85,11 @@ export default function Booking() {
     if (start && maxRun > 0 && duration > maxRun) setDuration(maxRun)
   }, [start, maxRun, duration])
 
-  const end = start && duration > 0 ? plusHours(start, duration) : ''
+  const end = start && duration > 0 ? clockTime(minutes(start) + duration * 60) : ''
 
   // итоговую цену (выходные, скидка за длительность, услуги, промокод) считает бэкенд
   useEffect(() => {
+    setPricingError('')
     setPrice(null)
     if (!start || duration < 1) {
       return
@@ -105,7 +107,7 @@ export default function Booking() {
         },
       })
         .then((p) => !ignore && setPrice(p))
-        .catch(() => !ignore && setPrice(null))
+        .catch(e => !ignore && setPricingError(e.message))
     }, 150)
     return () => {
       ignore = true
@@ -139,9 +141,15 @@ export default function Booking() {
           comment: contact.comment.trim() || null,
         },
       })
-      await api(`/bookings/${booking.id}/pay`, { method: 'POST', params: { payment_method: method } })
+      try {
+        await api(`/bookings/${booking.id}/pay`, { method: 'POST', params: { payment_method: method } })
+      } catch (paymentError) {
+        navigate('/account', {replace:true, state:{notice:`Бронь ${booking.booking_number} создана. Проверь статус оплаты в кабинете. ${paymentError.message}`}})
+        return
+      }
       navigate(`/booking/done/${booking.id}`, { replace: true })
     } catch (e) {
+      if (promo && /промокод/i.test(e.message)) { setPricingError(e.message); setPrice(null); return }
       setError(e.status === 409 ? 'Это время только что заняли — выбери другое' : e.message)
       // кто-то успел раньше — обновляем свободные часы
       if (e.status === 409) setReload((n) => n + 1)
@@ -151,7 +159,7 @@ export default function Booking() {
   }
 
   const step = !start ? 1 : !price ? 2 : 3
-  const chosen = services.filter((s) => serviceIds.includes(s.id))
+
 
   return (
     <PageLayout>
@@ -213,18 +221,22 @@ export default function Booking() {
               />
             </Section>
 
-            {services.length > 0 && (
-              <Section title="Дополнительно">
-                <ServicePicker services={services} value={serviceIds} onChange={setServiceIds} />
-              </Section>
-            )}
+            <Section title="Дополнительно">
+              <div className="mb-3 flex flex-wrap gap-2">
+                <input aria-label="Поиск услуг" placeholder="Поиск услуг" className="rounded-xl border border-line p-2" onChange={e => setServiceFilters({...serviceFilters,search:e.target.value})}/>
+                <select aria-label="Категория услуги" className="rounded-xl border border-line p-2" onChange={e => setServiceFilters({...serviceFilters,category:e.target.value})}><option value="">Все категории</option><option value="equipment">Оборудование</option><option value="assistant">Ассистенты</option><option value="makeup">Грим и визаж</option><option value="extra">Другое</option></select>
+                <select aria-label="Тариф услуги" className="rounded-xl border border-line p-2" onChange={e => setServiceFilters({...serviceFilters,is_per_hour:e.target.value})}><option value="">Любой тариф</option><option value="true">За час</option><option value="false">За бронь</option></select>
+              </div>
+              {serviceList.error || (serviceList.loading ? 'Загрузка…' : !serviceList.items.length && 'Услуги не найдены')}
+              <ServicePicker services={serviceList.items} value={serviceIds} onToggle={service => setSelectedServices(items => items.some(s => s.id === service.id) ? items.filter(s => s.id !== service.id) : [...items,service])}/>
+            </Section>
 
             <Section title="Контакты">
               <div className="grid gap-4 sm:grid-cols-2">
                 <label>
                   <span className="mb-2 block text-[13px] font-bold text-muted">Имя</span>
                   <input
-                    value={contact.name}
+                    maxLength={100} value={contact.name}
                     onChange={(e) => setContact({ ...contact, name: e.target.value })}
                     autoComplete="name"
                     className={inputCls}
@@ -234,7 +246,7 @@ export default function Booking() {
                   <span className="mb-2 block text-[13px] font-bold text-muted">Телефон</span>
                   <input
                     type="tel"
-                    value={contact.phone}
+                    maxLength={20} value={contact.phone}
                     onChange={(e) => setContact({ ...contact, phone: e.target.value })}
                     placeholder="+7 (900) 000-00-00"
                     autoComplete="tel"
@@ -245,7 +257,7 @@ export default function Booking() {
                   <span className="mb-2 block text-[13px] font-bold text-muted">Комментарий для студии</span>
                   <textarea
                     rows={3}
-                    value={contact.comment}
+                    maxLength={1000} value={contact.comment}
                     onChange={(e) => setContact({ ...contact, comment: e.target.value })}
                     placeholder="Например: будет 4 человека, нужна вешалка для одежды"
                     className={`${inputCls} h-auto resize-y py-3`}
@@ -262,8 +274,9 @@ export default function Booking() {
               end={end}
               duration={duration}
               price={price}
-              services={chosen}
+              services={selectedServices}
               promo={promo}
+              pricingError={pricingError}
               onPromo={setPromo}
               method={method}
               onMethod={setMethod}
