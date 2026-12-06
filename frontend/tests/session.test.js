@@ -76,3 +76,15 @@ test('ошибка сети объясняется пользователю бе
   assert.equal(getToken(), 'valid')
   clearToken()
 })
+
+test('конфликт будущих броней сохраняет detail для форм администратора', async () => {
+  const detail = 'Нельзя отключить зал: есть активные будущие бронирования'
+  globalThis.fetch = async () => new Response(JSON.stringify({ detail }), { status: 409 })
+  for (const [path, method, body] of [
+    ['/admin/rooms/1', 'PATCH', {is_active: false}],
+    ['/admin/rooms/1', 'DELETE', undefined],
+    ['/admin/rooms/1/schedules', 'PUT', []],
+  ]) {
+    await assert.rejects(api(path, {method, body}), {status: 409, message: detail})
+  }
+})
