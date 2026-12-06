@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import PageTitle from '../../components/admin/PageTitle.jsx'
 import { api } from '../../utils/api.js'
+import { paymentLabel } from '../../utils/payments.js'
 import { CLIENT_STATUS } from '../../utils/bookings.js'
 import { formatDate, formatPrice } from '../../utils/format.js'
 
@@ -16,8 +17,8 @@ export default function Payments() {
       .finally(() => setLoading(false))
   }, [])
 
-  const paid = bookings.filter((b) => ['confirmed','completed'].includes(b.status)).reduce((s, b) => s + b.total_price, 0)
-  const saved = bookings.filter((b) => ['confirmed','completed'].includes(b.status)).reduce((s, b) => s + (b.discount_amount || 0), 0)
+  const paid = bookings.filter((b) => b.is_paid === true).reduce((s, b) => s + b.total_price, 0)
+  const saved = bookings.filter((b) => b.is_paid === true).reduce((s, b) => s + (b.discount_amount || 0), 0)
 
   return (
     <div>
@@ -62,6 +63,9 @@ export default function Payments() {
                     <span className={`rounded-[14px] px-2.5 py-1 text-[13px] font-bold whitespace-nowrap ${st.cls}`}>
                       {st.label}
                     </span>
+                    <p className={`mt-2 text-sm ${b.is_paid ? 'text-success' : 'text-warning'}`}>
+                      {paymentLabel(b.is_paid, b.payment?.payment_method, b.payment?.status)}
+                    </p>
                   </td>
                   <td className="px-5 py-4 text-right">
                     <Link to={`/account/receipt/${b.id}`} className="font-bold whitespace-nowrap text-accent hover:underline">
