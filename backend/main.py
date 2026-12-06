@@ -93,21 +93,42 @@ async def check_db():
 
 # --- Вспомогательная функция расчета слотов ---
 
+TIME_OF_DAY_RANGES = {
+    "morning": (0, 12),
+    "day": (12, 17),
+    "evening": (17, 24),
+}
+
+
+def _schedule_bounds(target_date: date, open_time: time, close_time: time) -> tuple[datetime, datetime]:
+    """Границы рабочего дня; close_time=00:00 при открытии > 00:00 означает полночь следующего дня (24:00)."""
+    open_dt = datetime.combine(target_date, open_time)
+    close_dt = datetime.combine(target_date, close_time)
+    if close_time == time(0, 0) and open_time > time(0, 0):
+        close_dt += timedelta(days=1)
+    return open_dt, close_dt
+
+
+def _paginate(items: list, offset: int, limit: Optional[int]) -> list:
+    if limit is not None:
+        return items[offset:offset + limit]
+    if offset:
+        return items[offset:]
+    return items
+
+
 def calculate_slots(
     schedule: Schedule,
     bookings: List[Booking],
     target_date: date
 ) -> List[SlotResponse]:
     slots = []
-    current_time = schedule.open_time
+    open_dt, close_dt = _schedule_bounds(target_date, schedule.open_time, schedule.close_time)
+    slot_start = open_dt
     now = datetime.now()
 
-    while current_time < schedule.close_time:
-        slot_start = datetime.combine(target_date, current_time)
+    while slot_start + timedelta(hours=1) <= close_dt:
         slot_end = slot_start + timedelta(hours=1)
-        close_dt = datetime.combine(target_date, schedule.close_time)
-        if slot_end > close_dt:
-            break
 
         is_booked = any(
             b.status != BookingStatus.CANCELLED and
@@ -119,14 +140,11 @@ def calculate_slots(
         is_available = (not is_booked) and (not is_past)
 
         slots.append(SlotResponse(
-            time=current_time.strftime("%H:%M"),
+            time=slot_start.strftime("%H:%M"),
             is_available=is_available
         ))
 
-        next_dt = slot_start + timedelta(hours=1)
-        current_time = next_dt.time()
-        if next_dt.date() != target_date:
-            break
+        slot_start = slot_end
 
     return slots
 
@@ -369,9 +387,21 @@ async def get_rooms(
     features: Optional[List[str]] = Query(None, description="Особенности/оснащение: cyclorama, daylight, makeup, flash, parking, pets"),
     sort: Optional[str] = Query("rec", description="Сортировка: rec, cheap, expensive, rating"),
     only_available_today: bool = Query(False, description="Только залы со свободными слотами сегодня"),
+    time_of_day: Optional[str] = Query(None, description="Время суток для слотов: morning, day, evening"),
     slot_date: Optional[date] = Query(None, alias="date", description="Дата для расчета доступных слотов"),
+    limit: Optional[int] = Query(None, ge=1, le=100, description="Максимум залов в ответе"),
+    offset: int = Query(0, ge=0, description="Смещение для пагинации"),
     db: AsyncSession = Depends(get_db)
 ):
+    tod = None
+    if time_of_day and time_of_day.strip():
+        tod = time_of_day.strip().lower()
+        if tod not in TIME_OF_DAY_RANGES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Недопустимое значение time_of_day (ожидается morning, day или evening)"
+            )
+
     await refresh_bookings_lifecycle(db)
     query = (
         select(Room)
@@ -398,7 +428,7 @@ async def get_rooms(
     target_date = slot_date or date.today()
     target_dow = target_date.weekday()
     day_start = datetime.combine(target_date, time.min)
-    day_end = datetime.combine(target_date, time.max)
+    day_end = day_start + timedelta(days=1)
 
     response_rooms = []
     for room in rooms:
@@ -416,9 +446,16 @@ async def get_rooms(
             bookings_today = b_res.scalars().all()
 
             calculated = calculate_slots(sched, bookings_today, target_date)
-            today_free_slots = [s.time for s in calculated if s.is_available][:4]
+            free_slots = [s.time for s in calculated if s.is_available]
+            if tod:
+                start_h, end_h = TIME_OF_DAY_RANGES[tod]
+                free_slots = [
+                    t for t in free_slots
+                    if start_h <= int(t.split(":")[0]) < end_h
+                ]
+            today_free_slots = free_slots[:4]
 
-        if only_available_today and not today_free_slots:
+        if (only_available_today or tod) and not today_free_slots:
             continue
 
         room_dict = RoomResponse.model_validate(room).model_dump()
@@ -434,7 +471,7 @@ async def get_rooms(
             reverse=True,
         )
 
-    return response_rooms
+    return _paginate(response_rooms, offset, limit)
 
 @app.get("/api/rooms/{room_id}", response_model=RoomDetailResponse, tags=["Rooms"])
 async def get_room_detail(room_id: int, db: AsyncSession = Depends(get_db)):
@@ -779,7 +816,11 @@ def _normalize_and_validate_interval(raw_start: datetime, raw_end: datetime) -> 
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Время окончания брони должно быть позже времени начала"
         )
-    if start_time.date() != end_time.date():
+    is_midnight_end = (
+        end_time.time() == time(0, 0)
+        and end_time.date() == start_time.date() + timedelta(days=1)
+    )
+    if start_time.date() != end_time.date() and not is_midnight_end:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Бронирование должно начинаться и заканчиваться в пределах одного календарного дня"
@@ -872,7 +913,8 @@ async def create_booking(
     if not sched:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="В выбранный день зал не работает")
 
-    if start_time.time() < sched.open_time or end_time.time() > sched.close_time:
+    open_dt, close_dt = _schedule_bounds(start_time.date(), sched.open_time, sched.close_time)
+    if start_time < open_dt or end_time > close_dt:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Зал работает с {sched.open_time.strftime('%H:%M')} до {sched.close_time.strftime('%H:%M')}"
@@ -1933,6 +1975,8 @@ async def admin_list_rooms(
     area_range: Optional[List[str]] = Query(None),
     features: Optional[List[str]] = Query(None),
     sort: Optional[str] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=100),
+    offset: int = Query(0, ge=0),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
@@ -1951,6 +1995,10 @@ async def admin_list_rooms(
         features=features,
         sort=sort,
     )
+    if offset:
+        query = query.offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
     res = await db.execute(query)
     return res.scalars().all()
 
@@ -2537,6 +2585,7 @@ async def admin_replace_room_schedules(
     db: AsyncSession = Depends(get_db)
 ):
     """Обновление расписания работы площадки по дням недели (неуказанные дни становятся выходными)"""
+    await refresh_bookings_lifecycle(db)
     room = (
         await db.execute(select(Room).options(selectinload(Room.schedules)).where(Room.id == room_id))
     ).scalar_one_or_none()
@@ -2544,12 +2593,41 @@ async def admin_replace_room_schedules(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Площадка не найдена")
 
     seen_days = set()
+    new_schedule_by_day: dict[int, tuple[time, time]] = {}
     for item in items:
         if item.day_of_week in seen_days:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Дни недели не должны повторяться")
-        if item.open_time >= item.close_time:
+        is_midnight_close = item.close_time == time(0, 0) and item.open_time > time(0, 0)
+        if not is_midnight_close and item.open_time >= item.close_time:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Время открытия должно быть раньше закрытия")
         seen_days.add(item.day_of_week)
+        new_schedule_by_day[item.day_of_week] = (item.open_time, item.close_time)
+
+    # Проверяем, не ломает ли новое расписание уже существующие активные будущие брони
+    active_bookings_res = await db.execute(
+        select(Booking).where(
+            Booking.room_id == room_id,
+            Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+            Booking.end_time > datetime.now(),
+        )
+    )
+    for booking in active_bookings_res.scalars().all():
+        b_day = booking.start_time.date()
+        sched_times = new_schedule_by_day.get(b_day.weekday())
+        if not sched_times:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Нельзя сделать {b_day.strftime('%d.%m.%Y')} выходным: есть активная бронь #{booking.booking_number}",
+            )
+        open_dt, close_dt = _schedule_bounds(b_day, sched_times[0], sched_times[1])
+        if booking.start_time < open_dt or booking.end_time > close_dt:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Новое расписание конфликтует с активной бронью #{booking.booking_number} "
+                    f"({booking.start_time.strftime('%d.%m.%Y %H:%M')}–{booking.end_time.strftime('%H:%M')})"
+                ),
+            )
 
     room.schedules.clear()
     for item in items:

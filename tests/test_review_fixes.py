@@ -1150,3 +1150,146 @@ async def test_cash_payment_confirm_and_stale_pending_expiration():
                     if b:
                         await session.delete(b)
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_midnight_schedule_conflict_and_rooms_filters_pagination():
+    await init_db()
+    async with async_session_maker() as session:
+        admin = (await session.execute(select(User).where(User.role == UserRole.ADMIN).limit(1))).scalar_one()
+        client_user = (await session.execute(select(User).where(User.role == UserRole.CLIENT).limit(1))).scalar_one()
+        base_room = (await session.execute(select(Room).limit(1))).scalar_one()
+
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': 'admin'})}"
+    }
+    client_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(client_user.id), 'email': client_user.email, 'role': 'client'})}"
+    }
+
+    target_date = (datetime.now() + timedelta(days=40)).date()
+    next_date = target_date + timedelta(days=1)
+    dow = target_date.weekday()
+    ts = int(datetime.now().timestamp() * 1000)
+    temp_room_id = None
+    midnight_booking_id = None
+
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # Создаём временный зал для изоляции расписания
+            r_room = await client.post(
+                "/api/admin/rooms",
+                headers=admin_headers,
+                json={
+                    "studio_id": base_room.studio_id,
+                    "name": f"Night Hall {ts}",
+                    "category": "Фотостудия",
+                    "description": "Тестовый зал с работой до полуночи",
+                    "price_per_hour": 3000,
+                    "area": 60,
+                    "capacity": 8,
+                    "metro": "Тверская",
+                    "address": "ул. Тестовая, 1",
+                },
+            )
+            assert r_room.status_code == 201
+            temp_room_id = r_room.json()["id"]
+
+            # 1. Обновляем расписание с закрытием в 00:00 (полночь)
+            r_sched = await client.put(
+                f"/api/admin/rooms/{temp_room_id}/schedules",
+                headers=admin_headers,
+                json=[{"day_of_week": dow, "open_time": "18:00:00", "close_time": "00:00:00"}],
+            )
+            assert r_sched.status_code == 200
+
+            r_slots = await client.get(
+                f"/api/rooms/{temp_room_id}/available-slots",
+                params={"date": target_date.strftime("%Y-%m-%d")},
+            )
+            assert r_slots.status_code == 200
+            slot_times = [s["time"] for s in r_slots.json()["slots"]]
+            assert slot_times == ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]
+
+            # 2. Фильтр time_of_day: evening находит ночной зал, morning — нет, невалидный — 400
+            r_ev = await client.get(
+                "/api/rooms",
+                params={"date": target_date.strftime("%Y-%m-%d"), "time_of_day": "evening", "search": f"Night Hall {ts}"},
+            )
+            assert r_ev.status_code == 200
+            assert len(r_ev.json()) == 1
+            assert "18:00" in r_ev.json()[0]["today_available_slots"]
+
+            r_morn = await client.get(
+                "/api/rooms",
+                params={"date": target_date.strftime("%Y-%m-%d"), "time_of_day": "morning", "search": f"Night Hall {ts}"},
+            )
+            assert r_morn.status_code == 200
+            assert r_morn.json() == []
+
+            r_bad_tod = await client.get("/api/rooms", params={"time_of_day": "midnight"})
+            assert r_bad_tod.status_code == 400
+
+            # 3. Бронь до 00:00 следующего дня (22:00 -> next_date 00:00) разрешена, а 22:00 -> next_date 01:00 запрещена
+            r_bad_cross = await client.post(
+                "/api/bookings",
+                headers=client_headers,
+                json={
+                    "room_id": temp_room_id,
+                    "start_time": f"{target_date.strftime('%Y-%m-%d')}T22:00:00",
+                    "end_time": f"{next_date.strftime('%Y-%m-%d')}T01:00:00",
+                },
+            )
+            assert r_bad_cross.status_code == 400
+
+            r_mid_book = await client.post(
+                "/api/bookings",
+                headers=client_headers,
+                json={
+                    "room_id": temp_room_id,
+                    "start_time": f"{target_date.strftime('%Y-%m-%d')}T22:00:00",
+                    "end_time": f"{next_date.strftime('%Y-%m-%d')}T00:00:00",
+                },
+            )
+            assert r_mid_book.status_code == 201
+            midnight_booking_id = r_mid_book.json()["id"]
+
+            # 4. Запрет изменения расписания с активной бронью (сокращение до 22:00 или удаление дня -> 409)
+            r_conflict_hours = await client.put(
+                f"/api/admin/rooms/{temp_room_id}/schedules",
+                headers=admin_headers,
+                json=[{"day_of_week": dow, "open_time": "18:00:00", "close_time": "22:00:00"}],
+            )
+            assert r_conflict_hours.status_code == 409
+
+            r_conflict_drop = await client.put(
+                f"/api/admin/rooms/{temp_room_id}/schedules",
+                headers=admin_headers,
+                json=[],
+            )
+            assert r_conflict_drop.status_code == 409
+
+            # 5. Пагинация limit/offset в /api/rooms и /api/admin/rooms
+            r_all = await client.get("/api/rooms")
+            assert r_all.status_code == 200
+            if len(r_all.json()) >= 2:
+                r_page = await client.get("/api/rooms", params={"limit": 1, "offset": 1})
+                assert r_page.status_code == 200
+                assert len(r_page.json()) == 1
+                assert r_page.json()[0]["id"] == r_all.json()[1]["id"]
+
+            r_adm_page = await client.get("/api/admin/rooms", headers=admin_headers, params={"limit": 1, "offset": 0})
+            assert r_adm_page.status_code == 200
+            assert len(r_adm_page.json()) <= 1
+    finally:
+        async with async_session_maker() as session:
+            if midnight_booking_id:
+                b = await session.get(Booking, midnight_booking_id)
+                if b:
+                    await session.delete(b)
+            if temp_room_id:
+                r = await session.get(Room, temp_room_id)
+                if r:
+                    await session.delete(r)
+            await session.commit()
